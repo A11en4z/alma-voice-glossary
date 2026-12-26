@@ -6,7 +6,7 @@
 
 ## Alma 语音链路的现状
 
-Alma 桌面端把录音交给本地服务端的 `POST /api/speech/transcribe`。服务端 `transcribeSpeech` 读 `x-alma-audio-type` 或 `content-type` 判定音频类型，缺省按 `audio/wav`，文件名单侧写死为 `speech.wav`，再把 `?language=` 查询参数交给 `transcribeCloud`（源码：`D:\Alma\alma-server\lib\server.mjs`）。`transcribeCloud` 按 `whisper.provider` 分发，允许的识别通道只有 deepgram、soniox、dashscope、doubao、mimo、assemblyai、gladia、openai-compatible 八个，列表里没有本地通道。服务端任何失败都走同一个出口：控制台打 `[speech] cloud transcription failed:` 并返回 HTTP 502。这条链路里没有本地 whisper 调用，本机也没有下载任何本地 whisper 模型（`GET /api/whisper/models` 返回 `downloadedModels: []`）。桌面客户端自带的本地 whisper 只在识别通道不是云端通道时使用，与服务端转写接口无关。
+Alma 桌面端把录音交给本地服务端的 `POST /api/speech/transcribe`。服务端 `transcribeSpeech` 读 `x-alma-audio-type` 或 `content-type` 判定音频类型，缺省按 `audio/wav`，文件名单侧写死为 `speech.wav`，再把 `?language=` 查询参数交给 `transcribeCloud`（源码：`D:\Alma\alma-server\lib\server.mjs`）。`transcribeCloud` 按 `whisper.provider` 分发，允许的识别通道只有 deepgram、soniox、dashscope、doubao、mimo、assemblyai、gladia、openai-compatible 八个，列表里没有本地通道。上游通道调用失败（网络错误、非 2xx、超时）走同一个出口：控制台打 `[speech] cloud transcription failed:` 并返回 HTTP 502；provider 未配置或 `openai-compatible` 的 `baseUrl` 为空时返回 HTTP 400。这条链路里没有本地 whisper 调用，本机也没有下载任何本地 whisper 模型（`GET /api/whisper/models` 返回 `downloadedModels: []`）。桌面客户端自带的本地 whisper 只在识别通道不是云端通道时使用，与服务端转写接口无关。
 
 dashscope 通道按模型名路由，规则写在 `FUa`：模型名含 `realtime` 且以 `qwen` 开头走实时分支，含 `filetrans` 或以 `paraformer`、`fun-asr`、`sensevoice` 开头走异步文件转写分支，匹配 `/^qwen-audio-\d/` 走 qwen-audio-asr 分支，其余走 qwen-asr 分支。qwen-asr 分支的请求体只带 `parameters.asr_options`，其中 `enable_itn` 固定为 `false`，有语言时加 `language`。qwen-audio-asr 分支只带 `format`、wav 时的 `sample_rate: "16000"` 和可选的 `language_hints`。全文检索 `vocabulary_id` 与 `speech-biasing` 命中 0 次。Alma 现有通道无法携带热词参数，只改配置换模型也用不上热词。
 
