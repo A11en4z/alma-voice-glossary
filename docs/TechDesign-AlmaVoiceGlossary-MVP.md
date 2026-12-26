@@ -4,7 +4,7 @@
 
 本文档把 `docs/PRD-AlmaVoiceGlossary-MVP.md` 的需求落成可实现的结构。实现由编码 agent 完成，本文档只给组件边界、接口约定、时序与常量，不写实现代码。
 
-本文档引用的 Alma 源码事实出自 `D:\Alma\alma-server\lib\server.mjs`（Alma 0.4.3077）：`transcribeSpeech`（转写入口与 400/502 出口）、`n_i`（`openai-compatible` 客户端）、`Dqa`（`baseUrl` 拼接）、`t_i`（非 2xx 摘要）、`mki`/`qUa`/`hki`（dashscope 两条分支的请求构造与文本提取）、`updateSettings`（`PUT /api/settings` 的递归深合并）、`activatePlugin`/`deactivatePlugin`/`awaitPluginDispose`/`refresh`（插件生命周期）、`compileTypeScript`（`bun build --target node --format esm`）。插件 API 形态出自 `D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`。未在这两处核实的行为一律标注「待实测」。
+本文档引用的 Alma 源码事实出自 `D:\Alma\alma-server\lib\server.mjs`（Alma 0.4.3077）：`transcribeSpeech`（转写入口与 400/502 出口）、`n_i`（`openai-compatible` 客户端）、`Dqa`（`baseUrl` 拼接）、`t_i`（非 2xx 摘要）、`mki`/`qUa`/`hki`（dashscope 两条分支的请求构造与文本提取）、`updateSettings`（`PUT /api/settings` 的递归深合并）、`activatePlugin`/`deactivatePlugin`/`awaitPluginDispose`/`refresh`（插件生命周期）、`compileTypeScript`（`bun build --target node --format esm`）。插件 API 形态出自 `D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`。运行时行为另由三份实测报告核实：`docs/spike1-bun-plugin.md`（编译产物与端口释放）、`docs/spike2-client-timing.md`（`openai-compatible` 请求形态与服务端超时）、`docs/spike3-upstream-cost.md`（上游响应结构、热词规模与成本）。未在这四处核实的行为一律标注「待桌面客户端实测」。
 
 ## 架构总览
 
@@ -70,7 +70,7 @@
 
 ## 目录与路径
 
-插件目录是 `~/.config/alma/plugins/voice-glossary/`。Alma 用内置 Bun 把 `main.ts` 编译到 `userData/plugin-cache` 再 `await import`，插件目录里任何 `.ts`/`.json` 文件变化都会让缓存失效，所以多文件拆分不需要额外构建步骤。实现不要用 `__filename` 与 `__dirname`，源码里出现这两个标识会让 Alma 生成包装文件。
+插件目录是 `~/.config/alma/plugins/voice-glossary/`。Alma 用内置 Bun 把 `main.ts` 编译到 `userData/plugin-cache` 再 `await import`，插件目录里任何 `.ts`/`.json` 文件变化都会让缓存失效，所以多文件拆分不需要额外构建步骤。实现不要用 `__filename` 与 `__dirname`，源码里出现这两个标识会让 Alma 生成包装文件。编译产物落在 `%APPDATA%\alma\plugin-cache\<16 位十六进制哈希>.mjs`，`node:*` 保持外部 import，源码变化会让缓存失效（实测 1）。
 
 | 文件 | 内容 |
 | --- | --- |
@@ -85,7 +85,7 @@
 
 ### 监听与端点
 
-服务用 `node:http` 的 `createServer` 监听 `127.0.0.1:23901`。端口写死，不做动态分配：全局设置里存着 `baseUrl`，端口漂移会让设置指向错误目标。
+服务用 `node:http` 的 `createServer` 监听 `127.0.0.1:23901`。端口写死，不做动态分配：全局设置里存着 `baseUrl`，端口漂移会让设置指向错误目标。实测 1 确认编译后的插件能加载 `node:http`、`node:fs`、`node:crypto`、`node:path`、`node:os`，`permissions` 为空数组时也能监听 `127.0.0.1:23901`；插件进程里没有 `Bun` 全局对象，`node:http` 是唯一可用路径。
 
 | 端点 | 方法 | 用途 |
 | --- | --- | --- |
@@ -100,7 +100,7 @@
 
 服务在读请求体之前按顺序检查四件事，任何一项不过就返回非 2xx。
 
-1. 请求带 `Origin` 头时返回 `403`。Alma 的 `n_i` 只在 `apiKey` 非空时加 `Authorization` 头，源码里没有设置 `Origin`；底层 fetch 是否自动补 `Origin` 属于待实测项。
+1. 请求带 `Origin` 头时返回 `403`。实测 2 确认 Alma 的 `openai-compatible` 请求不带 `Origin` 也不带 `Referer`，这条拒绝规则不会误伤 Alma 自己的请求，不需要改成白名单。Alma 的 `n_i` 只在 `apiKey` 非空时加 `Authorization` 头；`apiKey` 为空字符串时 Alma 仍会发出请求但不带 `Authorization`，所以启用流程必须写 `apiKey`，否则本地服务的 Bearer 校验会让语音直接报错。
 2. `Authorization` 缺失或与本地 token 不一致时返回 `401`。比较用 `crypto.timingSafeEqual`，长度不同直接判失败。
 3. `Content-Length` 大于 25MB 时返回 `413`。流式读取累计超过 25MB 同样返回 `413` 并销毁连接。
 4. `Content-Type` 不是 `multipart/form-data` 或取不到 boundary 时返回 `400`。
@@ -125,7 +125,7 @@
   → 写日志行、更新状态栏
 ```
 
-multipart 解析器不引第三方依赖：取 `Content-Type` 里的 boundary，按 `--boundary` 切分，逐段解析头部，第一个 `name="file"` 的段作为音频并保留它的 `Content-Type` 与 `filename`，`model` 与 `language` 取文本段。缺 boundary、缺 `file` 段、`file` 段为空都返回 `400`。本地服务不解释 `model` 字段，Alma 缺省会发 `whisper-1`。
+multipart 解析器不引第三方依赖：取 `Content-Type` 里的 boundary，按 `--boundary` 切分，逐段解析头部，第一个 `name="file"` 的段作为音频并保留它的 `Content-Type` 与 `filename`，`model` 与 `language` 取文本段。缺 boundary、缺 `file` 段、`file` 段为空都返回 `400`。本地服务不解释 `model` 字段。实测 2 量到的请求形态是：字段顺序固定为 `file`、`model`、`language`；`file` 的 filename 恒为 `speech.wav`，它的 `Content-Type` 来自 `x-alma-audio-type` 请求头，缺省 `audio/wav`；`model` 在未设 `sttModel` 时是 `whisper-1`，设了 `sttModel` 就原样透传；`language` 总会发送，查询参数优先，缺省取 `whisper.language`，值为空串或 `auto` 时整个字段不发送；请求里没有 `Origin`、`Referer` 与任何 `x-alma-*` 头。
 
 ### 音频格式与采样率
 
@@ -133,7 +133,7 @@ Alma 的 `transcribeSpeech` 把 `x-alma-audio-type` 或 `content-type` 交给 `n
 
 WAV 头解析取 `fmt ` 块的 `audioFormat`、`channels`、`sampleRate`、`bitsPerSample` 与 `data` 块长度，音频时长按 `dataBytes / (sampleRate × channels × bitsPerSample / 8)` 计算并写进日志的 `audioMs`。解析失败不阻断请求：格式仍按 mime 判定，`audioMs` 记 `null`。
 
-本地服务不做重采样。请求体里的音频字节原样 base64 发给上游，`sample_rate` 填 WAV 头里的真实采样率（字符串），mp3 与 opus 不带 `sample_rate`。Alma 自己的 `qUa` 会在 16 bit PCM 时重采样到 16 kHz 并固定写 `"16000"`；桌面客户端在 `spResample`/`spWAV` 之后才发请求（上一轮对 `Alma.exe` 的静态结论，本轮未复核），预期到达的已经是 16 kHz 单声道 16 bit。这条假设由实测 2 核对：客户端实际发来的不是 16 kHz、或上游拒绝其他采样率的 WAV 时，本地服务补一个「16 bit PCM 转 16 kHz 线性重采样并重新封装 WAV」的步骤，同时把 `sample_rate` 固定成 `"16000"`。
+本地服务不做重采样。请求体里的音频字节原样 base64 发给上游，`sample_rate` 填 WAV 头里的真实采样率（字符串），mp3 与 opus 不带 `sample_rate`。Alma 自己的 `qUa` 会在 16 bit PCM 时重采样到 16 kHz 并固定写 `"16000"`；桌面客户端在 `spResample`/`spWAV` 之后才发请求（上一轮对 `Alma.exe` 的静态结论，实测 2 只覆盖服务端这一段），预期到达的已经是 16 kHz 单声道 16 bit。实测 2 确认服务端这一段不重采样：44.1 kHz 立体声的 176444 字节原样送达，长度与 SHA-256 都一致，本地服务按 WAV 头取真实采样率就够。桌面客户端真实录音路径仍待实测，客户端实际发来的不是 16 kHz、或上游拒绝其他采样率的 WAV 时，本地服务补一个「16 bit PCM 转 16 kHz 线性重采样并重新封装 WAV」的步骤，同时把 `sample_rate` 固定成 `"16000"`。实测 3 里 290446 字节的 WAV 编成 base64 后请求体是 378 KB 到 406 KB，全部被上游接受，体积上限没有测。
 
 Alma 的 `qUa` 收到 400 时会把音频上传到 OSS 再用 URL 重试一次。本地服务不做这一步：音频只发往百炼识别接口，不发往第三方对象存储。
 
@@ -141,9 +141,9 @@ Alma 的 `qUa` 收到 400 时会把音频上传到 OSS 再用 URL 重试一次�
 
 并发由一个计数信号量控制：在途上游请求最多 2 个，等待队列最多 4 个，队列满时新请求返回 `503 {"error": "busy"}`。排队等待计入总预算。
 
-超时用 `AbortSignal.timeout` 控制单次上游请求，用整请求的截止时间控制总预算，数字见「超时预算」。Alma 的 `n_i` 调 fetch 时不带 `signal`，Alma 侧没有超时保护；本地服务必须自己兜住，否则一次上游卡死会挂住 Alma 的转写请求直到桌面客户端放弃。
+超时用 `AbortSignal.timeout` 控制单次上游请求，用整请求的截止时间控制总预算，数字见「超时预算」。实测 2 确认 Alma 服务端对 `openai-compatible` 请求套了响应头超时（`network.timeout`，默认 30000 毫秒）并重试 3 次（`network.retryAttempts`，间隔 250、500、1000 毫秒），全部挂起时约 121.8 秒后返回 502，401 与 403 不重试。由此有三条实现约束：本地服务必须在 30 秒内写出响应头，否则 Alma 断开重发会让上游调用重复、成本翻倍；本地服务要监听响应连接的 `close`，连接断开时立刻中止在途上游请求；总预算必须小于单次响应头超时，而不是小于未知的客户端超时。桌面客户端自己的转写超时仍未量到。
 
-`server.keepAliveTimeout` 设 5000 毫秒，`headersTimeout` 设 10000 毫秒。关闭顺序固定：`server.close()` 停止接收新连接，`closeIdleConnections()` 放掉空闲连接，等待在途请求最多 2000 毫秒，最后 `closeAllConnections()`。这个顺序让在途请求有机会写完响应。
+`server.keepAliveTimeout` 设 5000 毫秒，`headersTimeout` 设 10000 毫秒。关闭顺序固定：`server.close()` 停止接收新连接，`closeIdleConnections()` 放掉空闲连接，等待在途请求最多 2000 毫秒，最后 `closeAllConnections()`。这个顺序让在途请求有机会写完响应。实测 1 确认它成立：四个场景的 `dispose` 耗时分别是无连接 2 毫秒、空闲 keep-alive 2 毫秒、在途 1500 毫秒请求 1214 毫秒（响应完整写回 200）、在途 3000 毫秒请求 2009 毫秒（等满 2000 毫秒后强制断开，客户端收到 ECONNRESET）。端口释放分两层：`server.close()` 一调用，新连接约 30 毫秒后就被拒绝，与在途连接无关；在途连接继续写响应，直到写完或被 `closeAllConnections()` 强制断开。`closeIdleConnections()` 在 Node 24 上冗余但无害，`closeAllConnections()` 必须留在 2000 毫秒等待之后，提前调用会立刻打断在途请求。对照实验里只调 `server.close()` 时，在途连接让 `close` 回调一直不触发，`dispose` 时长没有上界，所以这个顺序不改。
 
 ## 上游契约
 
@@ -170,7 +170,7 @@ Alma 的 `qUa` 收到 400 时会把音频上传到 OSS 再用 URL 重试一次�
 }
 ```
 
-`language_hints` 取 multipart 的 `language` 字段（本机为 `zh`），该字段缺失时省略。`vocabulary` 的键是术语、值是整数权重；启用词条为零或术语库损坏时整字段省略。校验与截断规则按 PRD 的「词条校验规则」执行。
+`language_hints` 取 multipart 的 `language` 字段（本机为 `zh`），该字段缺失时省略；实测 3 确认缺 `language_hints` 时中文热词照常生效（200 热词不带该字段仍是 5 个写法全中，input tokens 与带该字段时相同），所以缺 `language` 时不必强制补 `zh`。`vocabulary` 的键是术语、值是整数权重；启用词条为零或术语库损坏时整字段省略。校验与截断规则按 PRD 的「词条校验规则」执行。这套请求体已被实测 3 原样接受（22 次 200）。实测 3 的规模数据是：input tokens 随热词数是 114（0 条）、315（50 条）、923（200 条）、2222（500 条）、2261（2000 条），500 条之后基本封顶；把 5 个目标词放到 2000 条末尾仍是 5 个写法全中，说明上游不是按插入顺序截断前 N 条，封顶机制本轮未确认。
 
 ### 降级链路请求
 
@@ -186,7 +186,7 @@ Alma 的 `qUa` 收到 400 时会把音频上传到 OSS 再用 URL 重试一次�
 }
 ```
 
-降级请求不带任何热词字段。`language` 同样取 multipart 的 `language`，缺失时省略。
+降级请求不带任何热词字段。`language` 同样取 multipart 的 `language`，缺失时省略。这套请求体已被实测 3 原样接受。降级链路比增强贵：同一段 9 秒音频，降级 0.000288 美元，200 热词的增强调用 0.000115 美元，降级只在增强不可用时用。降级链路的 `enable_itn` 为 false，保留「十点」原写法，主链路默认做逆文本规范化输出「10点」，两条链路的输出格式不一致，用户能看出来。
 
 ### 响应文本提取
 
@@ -197,9 +197,11 @@ Alma 的 `qUa` 收到 400 时会把音频上传到 OSS 再用 URL 重试一次�
 3. `output.sentence` 是数组时拼接各段 `text`，是对象时取 `text`。
 4. 三处都取不到时返回空字符串，按失败处理。
 
-数组拼接照 Alma 的 `jG`：每段先 `trim()`，段间按两侧是否中日韩标点决定是否插空格。实现直接复刻该判定；复刻不了时退化为「逐段 trim 后直接相连」，并用实测 3 的真实多段响应核对。
+实测 3 核对了真实响应：主链路没有 `output.choices`，`output.sentence` 是对象（键为 `sentence_id`、`begin_time`、`end_time`、`text`、`channel_id`、`sentence_end`、`words`），`output.text` 是字符串且与 `output.sentence.text` 完全相同，所以提取顺序会先命中 `output.text`，对象分支是冗余但正确的兜底；降级链路的文本在 `output.choices[0].message.content[0].text`。
 
-返回给 Alma 的 `language` 取上游的 `output.choices[0].message.annotations[0].language`，取不到就回填请求里的 `language`，再取不到就写 `zh`。Alma 的 `n_i` 用大小写不敏感的 `^[a-z]{2,3}([-_][a-z0-9]+)*$` 校验该字段，不合规会直接丢弃。
+数组拼接照 Alma 的 `jG`：每段先 `trim()`，段间按两侧是否中日韩标点决定是否插空格。实现直接复刻该判定；复刻不了时退化为「逐段 trim 后直接相连」。实测 3 的 19 次主链路成功响应都是单句对象，数组形态没有实测到，多段拼接规则保留兼容。
+
+返回给 Alma 的 `language` 要分链路：主链路取不到 `annotations`，固定回填请求里的 `language`；降级链路可以从 `output.choices[0].message.annotations[0].language` 取到 `zh`。两处都取不到时回填请求里的 `language`，再取不到就写 `zh`。Alma 的 `n_i` 用大小写不敏感的 `^[a-z]{2,3}([-_][a-z0-9]+)*$` 校验该字段，不合规会直接丢弃；实测 2 确认 Alma 会把 `zh-CN` 规范成 `zh`，非法值直接丢弃并回填请求里的 `language`，本地服务固定回 `zh` 即可。
 
 ### 降级切换条件
 
@@ -210,27 +212,26 @@ Alma 的 `qUa` 收到 400 时会把音频上传到 OSS 再用 URL 重试一次�
 | 网络错误、连接失败 | 是 | |
 | 单次超时 | 是 | 剩余总预算不足 3000 毫秒时不降级 |
 | HTTP 5xx | 是 | |
-| HTTP 400 且摘要命中热词特征 | 是 | 特征词是 `vocabulary`、`hotword`、`hot word`、`热词` |
-| HTTP 400 且未命中特征 | 否 | 按非热词原因处理 |
+| HTTP 400 | 是 | 实测 3：热词型 400 的响应体只有 `code` 与 `message` 两个 `CLIENT_ERROR`，没有任何热词特征词，按摘要判定会漏判 |
 | HTTP 401、403 | 否 | 同一把密钥，降级也会失败 |
 | HTTP 429 | 否 | 限流，降级会加重限流 |
 | 其他 4xx | 否 | |
 | 降级也失败 | — | 返回非 2xx，不返回空文本 |
 
-热词特征词判定是启发式，摘要取不到时按不降级处理。实测 3 会用一次真实的 400 响应校准这组特征词。
+主链路 400 一律降级一次。按摘要里的热词特征词判定是已否决的方案：实测 3 把 `vocabulary` 传成数组触发的 400，响应体全文只有 `request_id`、`code` 与 `message`，`code` 与 `message` 都是 `CLIENT_ERROR`，摘要里没有 `vocabulary`、`hotword`、`hot word`、`热词` 里的任何一个词，特征词表会漏判，用户直接拿到失败。代价是音频本身有问题时多一次降级调用（约 0.0003 美元），降级也失败时仍返回非 2xx，行为不变。
 
 ### 超时预算
 
-PRD 约束给的是「单请求上游超时 15 秒、总预算小于客户端转写超时」，客户端转写超时目前未知。下表按实测 2 量出的客户端超时 T 决定取值，回填前先用默认档。
+PRD 约束给的是「单请求上游超时 15 秒、总预算小于客户端转写超时」。实测 2 量到的硬边界是 Alma 服务端的 30 秒响应头超时，总预算必须小于它；桌面客户端转写超时 T 仍未量到，下表按 T 决定取值，量到之前用默认档。实测 3 里主链路 19 次成功调用的耗时是 432 到 1599 毫秒（中位 748 毫秒），9000 毫秒的单次超时余量充足，热词规模不需要单独调超时。
 
-| 客户端转写超时 T | 单次上游超时 | 总预算 | 处理 |
+| 客户端转写超时 T（服务端硬上限 30 秒） | 单次上游超时 | 总预算 | 处理 |
 | --- | --- | --- | --- |
 | T ≥ 20 秒 | 9000 毫秒 | 15000 毫秒 | 默认档 |
 | 15 秒 ≤ T < 20 秒 | ⌊(T − 2000) / 2⌋ | T − 2000 毫秒 | 收紧 |
 | 10 秒 ≤ T < 15 秒 | ⌊(T − 1500) / 2⌋ | T − 1500 毫秒 | 降级余量很窄 |
 | T < 10 秒 | — | — | 启用前置检查拒绝并提示客户端超时过短 |
 
-单次上游超时任何情况下不超过 15000 毫秒。本地处理开销（读盘、base64、解析）按 1000 毫秒预留。
+单次上游超时任何情况下不超过 15000 毫秒，总预算任何情况下不超过 Alma 服务端的 30 秒响应头超时。本地处理开销（读盘、base64、解析）按 1000 毫秒预留。
 
 ### 错误码与状态栏文案
 
@@ -249,7 +250,7 @@ PRD 约束给的是「单请求上游超时 15 秒、总预算小于客户端转
 | 术语库损坏 | `200`（不带 `vocabulary`） | `错误：术语库文件损坏` |
 | 端口被占用（启用时） | — | `错误：端口 23901 被占用` |
 
-Alma 的 `n_i` 把非 2xx 摘要拼成 `HTTP <状态码> <摘要>`，`transcribeSpeech` 再统一变成 502。本地服务的状态码只影响 Alma 控制台里那句摘要和插件自己的日志，语音输入最终都会报错。真正危险的是本地服务返回 200 却给不出字符串 `text`，Alma 会静默当成空转写。
+Alma 的 `n_i` 把非 2xx 摘要拼成 `HTTP <状态码> <摘要>`，`transcribeSpeech` 再统一变成 502。实测 2 量到的摘要形如 `OpenAI Compatible: HTTP 401 unauthorized`，摘要取响应体里的 `error`、`message`、`detail` 之一，截断到 300 字符；`baseUrl` 不可达时 Alma 在 1778 毫秒后返回 502 与 `fetch failed`。本地服务的状态码只影响 Alma 控制台里那句摘要和插件自己的日志，语音输入最终都会报错。真正危险的是本地服务返回 200 却给不出字符串 `text`，Alma 会静默当成空转写，实测 2 已复现。
 
 ## 状态栏与通知
 
@@ -284,7 +285,7 @@ PRD 的 MVP 范围第 6 条与本节规则一致：降级成功只显示 `直连
 
 词条只含 PRD 定义的四个字段。读盘时保留词条上的未知字段并在写回时原样带回，外部编辑器加的备注不会被插件抹掉。`version` 不是 1 时按损坏处理。
 
-读盘在每次转写请求前同步执行一次（`readFileSync`），不缓存。文件不存在视为空词库，不报错。单个词条违规时跳过该词条并计入跳过数量，不让整份词库失效。
+读盘在每次转写请求前同步执行一次（`readFileSync`），不缓存。文件不存在视为空词库，不报错。单个词条违规时跳过该词条并计入跳过数量，不让整份词库失效。实测 3 确认上游只校验 `vocabulary` 的类型，不校验词条长度、权重范围与词条数量：18 个字符的超长词条、权重 100 与权重 0、2001 个词条都被上游返回 200，所以本地词条校验是唯一防线，不能省。
 
 写盘走「读最新 → 校验合并 → 写临时文件 → 原子改名」。临时文件名是 `glossary.json.tmp-<pid>-<随机串>`，写完 `fsync` 再 `fs.renameSync` 覆盖，Node 在 Windows 上用 `MOVEFILE_REPLACE_EXISTING` 语义。进程内所有写操作串行在一个 Promise 队列里，面板改动与导入共用。
 
@@ -310,7 +311,7 @@ PRD 的 MVP 范围第 6 条与本节规则一致：降级成功只显示 `直连
 4. 绑定 `127.0.0.1:23901`。`EADDRINUSE` 时失败并通知端口冲突，全局设置保持不变。
 5. 上游连通校验：用内置的一段 1 秒、16 kHz、单声道静音 WAV 调主链路一次。判据只看连通与鉴权，不看文本：`2xx` 通过；`401` 与 `403` 判为密钥无效；网络错误、超时、`5xx` 判为上游不可用；其他 `4xx` 视为连通通过。
 6. 保存快照（仅当 `featureEnabled` 由 false 变 true）：`GET /api/settings` 取 `whisper` 子树与 `speechProviders['openai-compatible']` 原对象，写进插件私有设置。
-7. `PUT /api/settings` 写 `whisper.provider = "openai-compatible"`、`speechProviders['openai-compatible'].baseUrl = "http://127.0.0.1:23901"`、`.apiKey` 写本地 token。插件不改 `whisper.sttModel`，快照与恢复都不碰它。
+7. `PUT /api/settings` 写 `whisper.provider = "openai-compatible"`、`speechProviders['openai-compatible'].baseUrl = "http://127.0.0.1:23901"`、`.apiKey` 写本地 token。插件不改 `whisper.sttModel`，快照与恢复都不碰它；实测 2 确认用户在设置界面填了 `sttModel` 时 Alma 会原样透传，本地服务不解释它。
 8. 回读 `GET /api/settings` 确认三项写入生效，不一致按失败处理。
 9. 写 `featureEnabled = true`，状态栏显示 `术语库增强`，通知成功。
 
@@ -318,7 +319,7 @@ PRD 的 MVP 范围第 6 条与本节规则一致：降级成功只显示 `直连
 
 ### 停用
 
-停用命令先读当前全局设置。`whisper.provider` 仍指向本插件端口时 `PUT` 恢复快照：`whisper` 子树整体写回，`baseUrl` 与 `apiKey` 恢复为启用前的值，原对象不存在时写 `null`。用户启用后手动改成别的通道时插件不覆盖用户的选择，只关本地服务。之后释放端口、写 `featureEnabled = false`、清空快照，状态栏显示 `未启用` 并通知。
+停用命令先读当前全局设置。`whisper.provider` 仍指向本插件端口时 `PUT` 恢复快照：`whisper` 子树整体写回，`baseUrl` 与 `apiKey` 恢复为启用前的值，原对象不存在时写 `null`。用户启用后手动改成别的通道时插件不覆盖用户的选择，只关本地服务。之后释放端口、写 `featureEnabled = false`、清空快照，状态栏显示 `未启用` 并通知。实测 2 确认 `PUT /api/settings` 的深合并只能覆盖键、不能删除键：停用后 `speechProviders` 里会留下一个 `openai-compatible: null`，读配置时 `null` 等同未配置，功能上等于没启用，验收标准 5 的「原对象不存在时为 `null`」与此一致。
 
 ### activate
 
@@ -341,7 +342,7 @@ PRD 的 MVP 范围第 6 条与本节规则一致：降级成功只显示 `直连
 4. 等在途请求最多 2000 毫秒，超时 `closeAllConnections()`。
 5. 释放面板、命令与状态栏。
 
-先恢复设置再关端口，是因为恢复设置才是让语音重新可用的关键路径；反过来会在恢复完成前把请求打到已关闭的端口上。`dispose` 不改 `featureEnabled`：插件刷新路径下 `activate` 会重新对齐，用户停用插件路径下设置被恢复成快照。
+先恢复设置再关端口，是因为恢复设置才是让语音重新可用的关键路径；反过来会在恢复完成前把请求打到已关闭的端口上。实测 1 支持这个顺序：停用瞬间在途超过 2000 毫秒的转写会被强制断开（客户端收到 ECONNRESET），实测 2 确认 Alma 会重试 3 次，先恢复设置正好让重试打到恢复后的通道。`dispose` 的耗时上界是「在途等待 2000 毫秒加关闭开销」，实测最大 2009 毫秒，`DISPOSE_BUDGET_MS` 扣掉恢复设置的 1500 毫秒后仍有约 500 毫秒余量。`dispose` 不改 `featureEnabled`：插件刷新路径下 `activate` 会重新对齐，用户停用插件路径下设置被恢复成快照。
 
 ### 启动竞态
 
@@ -377,7 +378,7 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 
 `notifications` 是必需的：`context.ui.showNotification` 在缺权限时只 `logger.warn`，启用失败与端口冲突的通知会静默消失。`settings:write` 是必需的：`featureEnabled`、快照与本地 token 走 `context.settings.update`，那是插件私有设置，改不到全局 `whisper.provider`。
 
-其余权限不声明。插件用 `node:http` 监听回环、用 `node:fs` 读写术语库、用 `fetch` 调百炼与 Alma 自身接口，源码里没有 `network:localhost` 权限位，这些行为也没有运行时闸门。`tools:register` 只有注册 AI 工具才需要，本插件不注册工具。清单不声明 `contributes.configuration`，避免本地 token 与快照出现在设置界面。实现时若 `context.settings.update` 不接受未声明的键，整体改用 `context.storage.local`，同时从清单里去掉 `settings:write`。
+其余权限不声明。插件用 `node:http` 监听回环、用 `node:fs` 读写术语库、用 `fetch` 调百炼与 Alma 自身接口，源码里没有 `network:localhost` 权限位，这些行为也没有运行时闸门。实测 1 确认 `permissions` 为空数组时监听回环、`node:fs` 写盘与回环 `fetch`（打 Alma 自身 `/api/plugins-path` 与本服务 `/healthz`）都正常。`tools:register` 只有注册 AI 工具才需要，本插件不注册工具。清单不声明 `contributes.configuration`，避免本地 token 与快照出现在设置界面。实现时若 `context.settings.update` 不接受未声明的键，整体改用 `context.storage.local`，同时从清单里去掉 `settings:write`。
 
 `activationEvents` 运行时不被读取，写上只为表达意图。
 
@@ -409,7 +410,7 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 | `errorSummary` | 脱敏后的摘要，截断 200 字符 |
 | `upstream` | `dashscope` 或 `stub` |
 
-日志不记音频字节、转写文本、词条内容、请求头与上游完整响应体。token 字段是否可用取决于上游是否返回 `usage`，字段名由实测 3 定案。
+日志不记音频字节、转写文本、词条内容、请求头与上游完整响应体。token 字段名已由实测 3 定案：两条链路都返回 `usage`，`inputTokens` 填 `usage.input_tokens`，`outputTokens` 填 `usage.output_tokens`，上游没返回 `usage` 时记 `null`。主链路可以另记 `usage.duration`（整数秒），降级链路可以另记 `usage.seconds` 与 `usage.audio_tokens`；主链路的 `usage` 拆不出音频 token 与文本 token，日志里不编造这个拆分。
 
 ### 仅测试用的上游地址覆盖
 
@@ -429,8 +430,8 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 | `MAX_BODY_BYTES` | 25 × 1024 × 1024 | 与 Alma 原始体上限一致 |
 | `MAX_CONCURRENT` | 2 | 在途上游请求上限 |
 | `MAX_QUEUE` | 4 | 等待队列上限 |
-| `UPSTREAM_TIMEOUT_MS` | 9000（待实测回填） | 单次上游超时，上限 15000 |
-| `TOTAL_BUDGET_MS` | 15000（待实测回填） | 整请求预算 |
+| `UPSTREAM_TIMEOUT_MS` | 9000 | 单次上游超时，上限 15000；实测 3 最大耗时 1599 毫秒 |
+| `TOTAL_BUDGET_MS` | 15000 | 整请求预算；必须小于 Alma 服务端 30 秒响应头超时 |
 | `MIN_FALLBACK_BUDGET_MS` | 3000 | 剩余预算低于它不降级 |
 | `SETTINGS_TIMEOUT_MS` | 1500 | `GET` 与 `PUT /api/settings` 超时 |
 | `DISPOSE_BUDGET_MS` | 4000 | 小于 Alma 的 5000 毫秒上限 |
@@ -450,37 +451,35 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 
 ## 验证与实测计划
 
-三条实测都在技术设计阶段完成，不写实现代码也能跑。实测 1 与实测 2 是本机操作，不产生费用。实测 3 调付费百炼接口，是否执行由老板决定；执行之前，文档里的成本、阈值与 `usage` 字段一律保持「待实测」。
+三条实测已完成并回填本文档，报告是 `docs/spike1-bun-plugin.md`、`docs/spike2-client-timing.md`、`docs/spike3-upstream-cost.md`。实测 1 与实测 2 是本机操作，没有产生费用；实测 3 调付费百炼接口 25 次，约 0.0033 美元。下面每条只留判据与结论，步骤与原始数据看报告。
 
-### 实测 1：编译后的内建模块与端口释放
+### 实测 1：编译后的内建模块与端口释放（已完成）
 
-目的：确认 Alma 用 `bun build --target node --format esm` 编译插件后，`node:http`、`node:fs`、`node:crypto`、`node:path` 在 `await import` 下可用，`dispose` 能在 5 秒内释放端口。
+判据是编译后的插件能加载 `node:http`、`node:fs`、`node:crypto`、`node:path`、`node:os` 并监听 23901，`dispose` 能在 5 秒内释放端口。
 
-步骤：写一个最小插件，监听 23901 并返回固定 JSON，`dispose` 关闭服务；`POST /api/plugins/refresh` 加载；`curl /healthz` 确认响应；用带 keep-alive 的连接请求一次后停用插件，立刻 `curl` 确认端口已释放。
+结论：全部成立，五个模块可用，`permissions` 为空数组时也能监听回环，四个场景的 `dispose` 耗时是 2、2、1214、2009 毫秒。`Bun.serve` 这条备选路径删掉，插件进程里 `globalThis.Bun` 是 `undefined`。端口 5 秒内不释放的判据不需要启用，现有关闭顺序正确。
 
-判据：全部通过则保持当前设计。`node:http` 不可用时改用 `Bun.serve`。端口 5 秒内不释放时，`dispose` 改成先 `closeAllConnections()` 再 `close()`。
+回填位置：「监听与端点」「并发、超时与关闭」「目录与路径」「dispose」「插件清单与权限」。步骤与原始数据见 `docs/spike1-bun-plugin.md`。
 
-回填位置：「监听与端点」与「并发、超时与关闭」。
+### 实测 2：客户端时序与请求形态（服务端部分已完成）
 
-### 实测 2：客户端时序与请求形态
+本轮只覆盖能在本机服务端自动化完成的部分：请求形态、`apiKey` 空值、服务端超时与重试、502 出口与设置恢复。桌面客户端的生效延迟、真实录音格式、客户端转写超时与正常退出是否调 `dispose` 仍待老板在桌面端实测。
 
-目的：确认 `PUT /api/settings` 之后客户端生效延迟、客户端是否要求 `openai-compatible.apiKey` 非空、客户端转写超时、Alma 的 `openai-compatible` 请求是否带 `Origin`、桌面客户端实际发来的音频格式、正常退出 Alma 是否调用 `dispose`。
+结论：请求不带 `Origin` 与 `Referer`，Origin 拒绝规则不用改；`apiKey` 为空字符串时 Alma 仍发请求但不带 `Authorization`，写 `apiKey` 的设计必要；服务端有 30 秒响应头超时与 3 次重试，全挂起约 121.8 秒后 502；服务端这一段不重采样；`PUT /api/settings` 深合并不能删键，停用后残留 `openai-compatible: null`。步骤与原始数据见 `docs/spike2-client-timing.md`。
 
-步骤：把 `ALMA_VOICE_GLOSSARY_UPSTREAM` 指向本地桩并启用；`PUT` 设置后分别在 0、200、500、1000 毫秒发起一次语音输入，记录首次命中桩的时间；把 `speechProviders['openai-compatible'].apiKey` 置空后再发一次语音输入；桩打印收到的全部请求头与 multipart 头部并把音频落盘；开启增强后正常退出 Alma 再重启，读 `GET /api/settings` 的 `whisper.provider`；让桩挂起 120 秒，观察客户端何时放弃。
+回填位置：「安全边界」「请求处理流水线」「音频格式与采样率」「并发、超时与关闭」「超时预算」「错误码与状态栏文案」「停用」。
 
-判据与回填：生效延迟超过 1 秒时，启用流程在回读确认后加固定等待并提示「稍等一秒再说话」，回填「启用」。客户端要求 `apiKey` 非空时保持当前写 `apiKey` 的设计。请求带 `Origin` 时，把 Origin 拒绝改成白名单（只放行 Alma 自己的来源），回填「安全边界」。采样率不是 16 kHz 时补重采样步骤，回填「音频格式与采样率」。正常退出会调 `dispose` 时，验收标准 7 的口径需要改写，回填 PRD。客户端超时量出来后回填「超时预算」。
+### 实测 3：上游真实响应与成本（已完成）
 
-### 实测 3：上游真实响应与成本
+结论：设计样例的请求体原样可用；两条链路都返回 `usage`，日志 token 字段定案为 `usage.input_tokens` 与 `usage.output_tokens`；主链路文本在 `output.text`，降级链路文本在 `output.choices[0].message.content[0].text`；热词有效，50 条即可 5 个写法全中，0 热词 3 次都只中 2 个；`language_hints` 缺失时中文热词照常生效；热词型 400 的摘要只有 `CLIENT_ERROR`，没有热词特征词；降级基线 T0 是 3 次合计命中 3 次，超过设计里「不超过 2 次」的阈值。本轮调付费接口 25 次，约 0.0033 美元。
 
-目的：拿到 `qwen-audio-3.1-asr-flash` 加 `parameters.vocabulary` 的完整响应结构、`usage` 字段、10 秒口述在 50/200/500 热词下的 token 与延迟、单次成本，以及 `language_hints` 缺失时中文热词是否生效。
+回填位置：「主链路请求」「降级链路请求」「响应文本提取」「降级切换条件」「超时预算」「日志」「术语库存储与并发」「取舍记录」与 PRD 的决策二、决策六、验收标准 1。步骤与原始数据见 `docs/spike3-upstream-cost.md`。
 
-步骤：用固定测试音频 T1，分别在 0、50、200、500 个热词下各调 3 次，脱敏后留存完整请求与响应；再跑一次不带 `language_hints` 的 200 热词请求；再用故意超长的词条触发一次 400。
+未测项留待后续：上游对 base64 载荷的体积上限、token 在 500 条后封顶的机制、`output.sentence` 的数组形态。
 
-判据与回填：`usage` 存在时定案日志字段名与取值，不存在时 token 字段固定为 `null`、成本改用时长估算，回填「日志」与 PRD 的 Budget。热词规模与延迟、成本的关系回填 PRD 的切换阈值。`language_hints` 缺失导致热词失效时，缺 `language` 时强制补 `["zh"]`，回填「主链路请求」。400 的摘要形态校准热词特征词，回填「降级切换条件」。base64 载荷接近上游上限时设定本地体积阈值，回填「音频格式与采样率」。
+### 验收标准 1 的基线口径（已定案）
 
-### 验收标准 1 的基线口径
-
-验收标准 1 的「转写三次，目标写法命中数不超过 2 次」先在实测 3 里取基线：同一段 T1 在停用增强的 `qwen3-asr-flash` 直连下转写 3 次，记 5 个目标写法合计命中次数 T0。判据固定为合计口径：增强组 3 次转写里 5 个写法全部命中，停用后 3 次合计命中不超过 2 次。基线本身超过 2 次（云端输出有波动）时，判据改成「增强组合计命中数大于停用后合计命中数」，并把口径写回 PRD 的验收标准 1。
+实测 3 在停用增强的 `qwen3-asr-flash` 直连下转写 3 次，5 个目标写法合计命中 T0 = 3 次，3 次命中的全是 `Magpie`，`Alma` 被写成 `Omer`，`祺元` 被写成 `奇源` 或 `奇缘`，`洛柯` 被写成 `洛科`，`璇枢` 被写成 `玄殊`。基础模型本来就能写对 `Magpie`，把它算进判据会抬高基线，所以判据把它排除。最终判据是：增强组 3 次转写里 5 个写法全部命中；停用后 3 次转写里 `祺元`、`洛柯`、`璇枢`、`Alma` 四个写法合计命中 0 次（实测 0/12）。固定测试音频用 `spikes/spike3/T1.wav`（Huihui 合成，9.075 秒，16 kHz 单声道 16 bit，朗读文本是「帮我核对一下 Magpie 和 Alma 的配置，再通知祺元、洛柯和璇枢明天上午十点开会。」）。PRD 的验收标准 1 已按这条改写。
 
 ## 取舍记录
 
@@ -496,37 +495,41 @@ WAV 只解析头、不重采样。解析头是为了拿到采样率与音频时�
 
 未启用时不监听端口。端口只在启用后存在，攻击面与资源占用都更小；代价是未启用时 `/healthz` 不可用，验收标准 7 只在启用后测。
 
-不写 `whisper.sttModel`。少写一个键就少一处恢复面，Alma 缺省发的 `whisper-1` 本地服务不解释；代价是设置界面里的模型名与实际使用的模型不一致。
+不写 `whisper.sttModel`。少写一个键就少一处恢复面，Alma 缺省发的 `whisper-1` 本地服务不解释；代价是设置界面里的模型名与实际使用的模型不一致。实测 2 确认用户在设置界面填了 `sttModel` 时 Alma 会原样透传，本地服务同样不解释。
 
 不实现 Alma `qUa` 的 OSS 上传重试。音频只发往百炼识别接口，不发往第三方对象存储；代价是超长音频在 400 时不会像 Alma 那样自动换 URL 重试。
 
+降级不是省钱路径。同一段 9 秒音频，降级链路 0.000288 美元，200 热词的增强调用 0.000115 美元，降级只在增强不可用时用；代价是音频本身有问题时，400 一律降级会多一次调用。
+
+增强与降级的输出格式不一致。主链路默认做逆文本规范化，「十点」输出成「10点」，降级链路 `enable_itn` 为 false 保留「十点」；代价是用户能看出两条链路的差别，降级时数字写法会变。
+
 ## 待实测确认的假设
 
-1. 编译后的插件能加载 `node:http` 等内建模块，`dispose` 能在 5 秒内释放端口（实测 1）。
-2. Alma 的 `openai-compatible` 请求不带 `Origin` 头（实测 2）。
-3. 桌面客户端发来的音频是 16 kHz、单声道、16 bit 的 WAV（实测 2，沿用上一轮静态结论）。
-4. 客户端在 `PUT /api/settings` 之后的生效延迟，以及是否要求 `apiKey` 非空（实测 2）。
-5. 客户端单次转写的超时值（实测 2）。
-6. 正常退出 Alma 不调用插件 `dispose`（实测 2）。
-7. 上游返回 `usage` 字段及其字段名（实测 3）。
-8. `language_hints` 缺失时中文热词是否生效（实测 3）。
-9. 热词规模对 token、延迟与成本的影响，以及切换阈值（实测 3）。
-10. 上游对 base64 音频载荷的体积上限（实测 3）。
-11. 上游 400 的摘要形态是否包含热词特征词（实测 3）。
+已由实测确认、不再列为假设：编译后的插件能加载内建模块与释放端口（实测 1）；`openai-compatible` 请求不带 `Origin`（实测 2）；上游返回 `usage` 及其字段名、`language_hints` 缺失时热词仍生效、热词规模对 token 与延迟的影响、热词型 400 的摘要形态（实测 3）。
+
+仍待确认：
+
+1. 桌面客户端在 `PUT /api/settings` 之后的生效延迟（需桌面端实测）。
+2. 桌面客户端是否在界面上强制 `openai-compatible.apiKey` 非空（需桌面端实测；服务端只要求 `baseUrl` 非空）。
+3. 桌面客户端单次转写的超时值（需桌面端实测；服务端这一段是 30 秒响应头超时加 3 次重试）。
+4. 桌面客户端真实语音输入的音频格式与请求头（需桌面端实测；服务端这一段不重采样）。
+5. 正常退出 Alma 是否调用插件 `dispose`（需桌面端实测）。
+6. 上游对 base64 音频载荷的体积上限（实测 3 只发了 290446 字节的音频，请求体 378 KB 到 406 KB）。
+7. 上游 token 在 500 条热词后封顶的机制（实测 3 调用次数用尽，机制未确认）。
 
 ## Handoff Context
 
 - App: Alma 语音术语库（插件 id `voice-glossary`）
 - User level: Developer
 - Platform: Windows，Alma 桌面版 0.4.3077
-- Budget: 现有百炼账号按量付费；单次口述成本上限待实测 3 回填
+- Budget: 现有百炼账号按量付费；10 秒口述、200 热词约 0.00012 美元（1000 次约 0.83 元），500 与 2000 热词单次约 0.0019 元，降级单次约 0.0023 元
 - Timeline: 未指定
 - Mode: Guided
 - Constraints: 不修改 Alma 服务端源码；不用 OpenAI/GPT/Codex；术语库存本地；密钥不写入术语库文件、日志、错误响应与源码；本地服务只绑 127.0.0.1:23901；实现交给 herdr 里的编码 agent
 - Decisions: 插件内本地转写服务；主链路 `qwen-audio-3.1-asr-flash` 加即时热词；降级 `qwen3-asr-flash` 直连一次；端口固定 23901；WAV 只解析头不重采样；每次请求同步读盘；未启用时不监听端口；测试用上游覆盖只认环境变量；状态栏四态固定文本
-- Source files: `docs/PRD-AlmaVoiceGlossary-MVP.md`；`docs/research-AlmaVoiceGlossary.md`；`D:\Alma\alma-server\lib\server.mjs`；`D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`
-- Open questions: 见「待实测确认的假设」
-- Next stage: `vibe-agents` 生成实现指令；顺序是先实测 2、再实测 1、最后由老板决定是否执行实测 3
+- Source files: `docs/PRD-AlmaVoiceGlossary-MVP.md`；`docs/research-AlmaVoiceGlossary.md`；`docs/spike1-bun-plugin.md`；`docs/spike2-client-timing.md`；`docs/spike3-upstream-cost.md`；`D:\Alma\alma-server\lib\server.mjs`；`D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`
+- Open questions: 桌面客户端 5 项（生效延迟、是否强制 `apiKey` 非空、转写超时、真实录音格式、正常退出是否调 `dispose`）加上游 base64 体积上限与 token 封顶机制，见「待实测确认的假设」
+- Next stage: `vibe-agents` 生成实现指令；三条实测已完成并回填，桌面客户端 5 项可与实现并行验证
 
 ---
 
