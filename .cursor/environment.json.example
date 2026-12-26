@@ -1,0 +1,9 @@
+{
+  "install": "尚未建立（实现落地后回填）",
+  "terminals": [
+    {
+      "name": "dev",
+      "command": "curl -fsS -X POST http://127.0.0.1:23001/api/plugins/refresh"
+    }
+  ]
+}

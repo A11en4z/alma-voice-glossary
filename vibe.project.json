@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "templateVersion": "0.4.0",
+  "mode": "guided",
+  "tools": [
+    "claude",
+    "cursor",
+    "gemini"
+  ],
+  "documents": {
+    "prd": "docs/PRD-AlmaVoiceGlossary-MVP.md",
+    "techdesign": "docs/TechDesign-AlmaVoiceGlossary-MVP.md"
+  }
+}

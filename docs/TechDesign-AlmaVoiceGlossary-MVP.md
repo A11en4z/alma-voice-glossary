@@ -529,7 +529,7 @@ WAV 只解析头、不重采样。解析头是为了拿到采样率与音频时�
 - Decisions: 插件内本地转写服务；主链路 `qwen-audio-3.1-asr-flash` 加即时热词；降级 `qwen3-asr-flash` 直连一次；端口固定 23901；WAV 只解析头不重采样；每次请求同步读盘；未启用时不监听端口；测试用上游覆盖只认环境变量；状态栏四态固定文本
 - Source files: `docs/PRD-AlmaVoiceGlossary-MVP.md`；`docs/research-AlmaVoiceGlossary.md`；`docs/spike1-bun-plugin.md`；`docs/spike2-client-timing.md`；`docs/spike3-upstream-cost.md`；`D:\Alma\alma-server\lib\server.mjs`；`D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`
 - Open questions: 桌面客户端 5 项（生效延迟、是否强制 `apiKey` 非空、转写超时、真实录音格式、正常退出是否调 `dispose`）加上游 base64 体积上限与 token 封顶机制，见「待实测确认的假设」
-- Next stage: `vibe-agents` 生成实现指令；三条实测已完成并回填，桌面客户端 5 项可与实现并行验证
+- Next stage: `vibe-agents` 已完成，`AGENTS.md` 与 `agent_docs/` 已按定稿填实；下一步进入 `vibe-build` 实现插件源码，桌面客户端 5 项可与实现并行验证
 
 ---
 

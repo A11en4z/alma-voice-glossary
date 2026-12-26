@@ -124,7 +124,7 @@ Alma 语音术语库让中文口述里的专有名词按用户维护的写法转
 - Decisions: 热词走本地术语库加即时热词；识别模型 `qwen-audio-3.1-asr-flash`；中间层为插件内本地转写服务；术语库文件 `~/.config/alma/voice-glossary/glossary.json`；两档链路加显式失败；改全局设置走 `PUT /api/settings`；密钥默认复用 `speechProviders.dashscope.apiKey`；只写元数据日志
 - Source files: `docs/research-AlmaVoiceGlossary.md`；`docs/spike1-bun-plugin.md`；`docs/spike2-client-timing.md`；`docs/spike3-upstream-cost.md`；`D:\Alma\alma-server\lib\server.mjs`；`D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`
 - Open questions: 桌面客户端 5 项（`PUT /api/settings` 后生效延迟、是否强制 `openai-compatible.apiKey` 非空、转写超时值、真实录音格式与请求头、正常退出是否调用 `dispose`）；上游 base64 音频体积上限；上游 token 在 500 条热词后封顶的机制
-- Next stage: 三条实测已完成并回填 PRD 与技术设计（`docs/TechDesign-AlmaVoiceGlossary-MVP.md`）；下一步进入 `vibe-agents` 生成实现指令，桌面客户端 5 项可与实现并行验证
+- Next stage: `vibe-agents` 已完成，`AGENTS.md` 与 `agent_docs/` 已按定稿填实；下一步进入 `vibe-build` 实现插件源码，桌面客户端 5 项可与实现并行验证
 
 ---
 
