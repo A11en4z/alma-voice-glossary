@@ -1,21 +1,26 @@
 # 运行时验收报告 —— Alma 语音术语库插件（vibe-verify）
 
-- 验收对象：`plugin/`（插件 id `voice-glossary`，版本 0.1.0），仓库 `HEAD=ef2df34`，实现、独立审查、复审修复均已完成
+- 验收对象：`plugin/`（插件 id `voice-glossary`，版本 0.1.0），仓库 `HEAD=ef2df34`（下午复验时 `HEAD=c3ae082`，含启动竞态修复），实现、独立审查、复审修复均已完成
 - 验收对象运行位置：`C:\Users\17480\.config\alma\plugins\voice-glossary\`（已安装、`status=enabled`）
 - 验收时间：2026-12-27 11:50 – 11:58（Asia/Shanghai），对应 UTC `03:50–03:58`
 - 依据：`docs/PRD-AlmaVoiceGlossary-MVP.md`（AC1–AC11）、`docs/TechDesign-AlmaVoiceGlossary-MVP.md`、`docs/review-implementation-AlmaVoiceGlossary.md`
+
+> **2026-12-27 下午补充（Alma 升级到 0.4.3125 后真机复验 AC7）**
+> 用户把 Alma 从 0.4.3077 升级到 **0.4.3125**（Alma.exe 0.4.3125 + Go server 0.4.3125，本地时间 14:55:46 启动，pid 22408）并重启；重启前插件处于启用态（`featureEnabled=true`、`whisper.provider=openai-compatible`、`baseUrl=http://127.0.0.1:23901`、本地 token 64 位、快照存在）。借此把 **AC7 在真机重启中复验**，结论由「未验证」改为 **通过**。
+> 本次补充只改动：AC7 小节、结论汇总表的 AC7 行、付费调用计数（15 → **17** 次）、未验证清单（移出 AC7）、以及结束状态与证据索引。AC1–AC6、AC8–AC11 的结论与证据仍是 `HEAD=ef2df34` 那一轮的结果，未变。补充轮为只读复核（`native.log` / `lifecycle.log` / `voice-glossary.log` / 当前设置），未重启 Alma、未启用插件、未新增任何付费调用；本轮复核插件已安装 9 个文件与仓库 `HEAD=c3ae082` 逐字节一致、`node --test tests/` **125 项全绿**。
 
 ## 环境与版本
 
 | 项 | 值 |
 | --- | --- |
-| Alma 服务端 | 0.4.3077 运行中，`http://127.0.0.1:23001`（全程未重启、未退出、未 kill） |
+| Alma 服务端 | 上午那轮为 **0.4.3077** 运行中，`http://127.0.0.1:23001`（该轮全程未重启、未退出、未 kill）；下午复验时已是 **0.4.3125**（`/api/health` 报 `version=0.4.3125, goVersion=0.4.3125`），由用户于本地时间 14:55:46 重启（见 AC7） |
 | 运行时 | Node v24.24.0（验收脚本），Bash 5.3（Git Bash） |
 | 插件 | `voice-glossary` 0.1.0，`status=enabled`，`installedAt=2026-12-27T03:10:05.337Z`，`updatedAt=2026-12-27T03:32:03.084Z` |
+| 插件（下午复验） | 已安装的 9 个文件与仓库 `HEAD=c3ae082` 逐字节一致（含 `main.ts` sha16 `a5f8d12b1a38a6b7`）；`%APPDATA%\alma\plugin-cache\27ca1347ca529964.mjs`（12:24 生成）包含 c3ae082 的启动竞态重试代码（含字符串「启动期复查仍读不到 Alma 设置」） |
 | 固定测试音频 T1 | `spikes/spike3/T1.wav`，290446 字节，sha256 前 16 位 `c495ce4e31037dc0`，WAV 头解析 9075 毫秒 |
 | 固定测试音频 T2 | **仓库与本机都不存在**（`find` 全仓只有 `T1.wav` 一个 wav；`spike2` 报告里的「T2」是手写正弦波 1000 毫秒，不是语音，与 AC2 说的「基线把 Magpie 转写成 make pie」的 T2 不是同一个资产） |
 | 验收开始时的现场 | `whisper.provider=dashscope`、`speechProviders['openai-compatible']=null`、`featureEnabled=false`、快照 `null`、23901 未监听、状态栏 `未启用`、`glossary.json` 5 条（Magpie/Alma/祺元(superHot)/洛柯/璇枢，权重 4 全启用，sha256 前 16 位 `d35aa31006466200`）、`exports/` 空、日志 3 行 646 字节 |
-| 真实百炼付费调用 | **15 次**（明细见「付费调用清单」），估算成本 ≲ 0.002 美元 |
+| 真实百炼付费调用 | **17 次**（上午那轮 15 次 + 下午 AC7 复验 2 次，明细见「付费调用清单」），估算成本 ≲ 0.002 美元 |
 
 验收脚本与原始证据全部写在仓库外：`C:\Users\17480\AppData\Local\Temp\vg-verify\`（下称「证据目录」），仓库只新增本报告。密钥、本地 token 与设置快照从未打印：所有读设置/读日志的脚本都在打印前脱敏（`sk-…`、`Bearer …`、64 位十六进制 token 一律替换成 `<redacted>`）。
 
@@ -42,6 +47,7 @@
 | 分文件单测 | `node --test tests/<file>` 逐文件跑 | `glossary.test.ts` 30、`upstream.test.ts` 21、`server.test.ts` 7、`server-pipeline.test.ts` 22、`settings-bridge.test.ts` 8、`state.test.ts` 8、`main.test.ts` 23，合计 119，全绿 |
 | 已安装目录与仓库是否一致 | 自写只读脚本 `cmp-install.mjs`（逐个文件 sha256 比对，不运行 `install.mjs`、不改任何文件） | 9 个文件（`constants.ts`/`glossary.ts`/`main.ts`/`manifest.json`/`panel.html`/`server.ts`/`settings-bridge.ts`/`state.ts`/`upstream.ts`）字节一致，已安装目录**没有**多余文件 |
 | Typecheck / Lint / Build | 仓库无对应脚本（`agent_docs/testing.md` 记录，TS 由 Alma 内置 Bun 在加载插件时编译校验） | 无脚本可跑；真实编译发生在插件刷新时，本轮 `POST /api/plugins/refresh` 成功（见 AC5），`native.log` 有 `Compiling TypeScript: …\main.ts` 后紧接插件激活成功 |
+| 下午复验（`HEAD=c3ae082`，含启动竞态修复） | `node --test tests/`（仓库根目录）+ 已安装目录 9 文件 sha256 比对（只读） | **125 项全部通过**（0 失败、0 跳过，5.61 秒；多出的 6 项即 `启动竞态：…` 回归），已安装目录与仓库逐字节一致；缓存 bundle `27ca1347ca529964.mjs` 含该修复 |
 
 ---
 
@@ -57,7 +63,7 @@
 | AC4 桩上游 500/401 | **未验证** | `ALMA_VOICE_GLOSSARY_UPSTREAM` 必须在 Alma 启动前设好，本轮不允许重启 Alma；单测覆盖齐全（`server-pipeline.test.ts` 22 项全绿） | 0 |
 | AC5 停用后设置恢复 + B2 + B1 | **通过** | 三条路径都在真实进程里跑过：干净停用、`refresh → 停用`、`停用 → 再启用 → 转写 200` | 1（再启用的前置校验）+1（再启用后转写）+1（refresh 后停用的 dashscope 转写） |
 | AC6 停用插件后转写仍成功 | **通过** | `POST /api/plugins/voice-glossary/disable` 后设置已恢复、状态栏项与面板被移除、dashscope 转写 200；`POST …/enable` 后插件重新激活并按 `featureEnabled=true` 重新对齐 | 1（dashscope 转写） |
-| AC7 重启 Alma 后 15 秒内仍生效 | **未验证** | 不能重启 Alma；用 `refresh`（dispose+activate，同一条 `activate` 分支）做代理验证，并给出人工步骤 | 0 |
+| AC7 重启 Alma 后 15 秒内仍生效 | **通过**（下午真机重启复验，Alma 0.4.3125） | 重启后 23 秒（后端就绪后约 15 秒）检查：`provider=openai-compatible`、`baseUrl=127.0.0.1:23901`、`apiKey` 64 位、`/healthz` 200 `state=enhanced`、状态栏 `术语库增强`；T1 转写 5/5 命中（`tier=enhanced, hotwords=5, superHotwords=1`）；插件激活日志在服务就绪后数秒内、无 error；启动竞态修复 c3ae082 生效（重启后 0 次「读不到 Alma 设置」） | 1（AC7 的 T1 转写）+1（本轮启用前置校验，属启用命令本身） |
 | AC8 端口冲突 | **通过** | 占住 23901 后启用命令 13 毫秒失败（`EADDRINUSE`），设置完全不变，通知与状态栏给出「端口 23901 被占用」 | 0 |
 | AC9 哨兵与日志内容 | **部分通过** | 真实路径扫描：术语库/元数据日志/exports/Alma `native.log`（12 MB）里没有百炼密钥、本地 token、转写文本、音频载荷；**哨兵与桩上游部分未验证** | 0 |
 | AC10 请求体校验与截断 | **部分通过** | 运行时证据：面板非法权重/超长/片段过多被拒且不写盘；2100 条启用词条下 `hotwords=2000 / superHotwords=50 / dropped=100`；停用词条不进热词计数（AC3）。**上游请求体检查（桩）未验证** | 0 |
@@ -149,9 +155,27 @@
 - `POST /api/plugins/voice-glossary/enable`（83 毫秒）：状态栏项重新出现（`术语库增强`）、面板 `voice-glossary:glossary` 重新注册，`activate` 按 `featureEnabled=true` 重新对齐：`provider=openai-compatible`、`baseUrl=127.0.0.1:23901`、`/healthz` 通过、快照仍是原来那份（`capturedAt` 未变），随后一次 T1 转写 200 且 5/5 命中（`plugin-enable.json`、`state-after-plugin-enable.json`、`ac6-b.json`）。
 - 最后用停用命令把 `featureEnabled` 归零（现场恢复要求），返回 `restored:true`。
 
-### AC7 —— 重启 Alma 后 15 秒内仍生效（未验证）
+### AC7 —— 重启 Alma 后 15 秒内仍生效（通过，2026-12-27 下午真机重启复验）
 
-硬约束禁止重启 Alma，因此「重启后 15 秒内」的时序判据无法实测。最接近的运行时替代证据是 `refresh` 路径：它同样走 `dispose → activate`，且 `activate` 的 `featureEnabled=true` 分支被完整执行——先绑端口、自检 `GET /healthz`（不调上游、不花钱）、`PUT` 对齐、回读确认，之后状态栏 `术语库增强`、`/healthz` 通过、转写 5/5 命中。但它不能证明 Alma 冷启动时 `loadPlugins().then(activateEnabledPlugins())` 与 `server.listen` 之间的启动窗口期行为，也不能证明 15 秒这个时间上界。人工步骤见下。
+上午那轮因硬约束不得重启 Alma，本条记为「未验证」，只用 `refresh`（`dispose → activate`）做代理验证。下午用户把 Alma 从 0.4.3077 升级到 **0.4.3125** 并重启了一次，重启前插件处于启用态（`featureEnabled=true`、`whisper.provider=openai-compatible`、`baseUrl=http://127.0.0.1:23901`、本地 token 64 位、快照存在），于是**按 AC7 原文在真机冷启动里复验通过**。以下为复核到的证据（本轮只读复核日志与当前设置，未重启 Alma、未启用插件、未新增付费调用）。
+
+**重启与启动时间线（本地时间 = UTC+8）**
+
+| 时刻 | 证据 |
+| --- | --- |
+| 06:53:27.017Z（14:53:27）旧进程退出 | `%APPDATA%\alma\lifecycle.log`：`pid=28256 v=0.4.3077 before-quit reason=unattributed …` → `quit exitCode=0`；`native.log` 第 45952 行 `POST /api/hooks/app-will-quit` |
+| 06:55:46.318Z（14:55:46）新进程启动 | `lifecycle.log`：`pid=22408 v=0.4.3125 launch {"platform":"win32"}`；`native.log` 第 45958 行 `14:55:46 shortcut … Alma.lnk` |
+| 14:55:54 后端就绪 | `native.log` 第 45961 行 `[alma-server] Go server on http://127.0.0.1:23001 (build 0.4.3125)`；第 45976 行 `backend: alma-server ready on http://127.0.0.1:23001 (version="0.4.3125", goVersion="0.4.3125")`；第 46026 行 `[alma-server] Alma 0.4.3125 ready on http://127.0.0.1:23001` |
+| 14:55:54–14:55:55 插件自动激活 | `native.log` 第 46021 行 `[Plugins] Activating plugin: Alma 语音术语库 (voice-glossary)`；第 46022 行 `Compiling TypeScript: C:\Users\17480\.config\alma\plugins\voice-glossary\main.ts`；第 46023 行 `Using cached compilation: C:\Users\17480\AppData\Roaming\alma\plugin-cache\27ca1347ca529964.mjs`；第 46065–46069 行注册 5 个命令；第 46070 行 `[Plugins] Plugin activated: Alma 语音术语库`，**无 error 行**。该激活块与 14:55:54–14:55:55 的启动/请求行交错（Node 段日志无逐行时间戳，只能据相邻带时间戳的行推断），即**服务就绪后约 1 秒内**插件已完成激活 |
+| 06:56:09–06:56:10（14:56:09）检查点 | 启动后约 **23 秒**、后端就绪后约 **15 秒**（`native.log` 第 46477 行 `2026-12-27T06:56:10.742Z GET /api/plugins/ui-host` 与这次检查对得上）：`GET /api/settings` → `whisper.provider=openai-compatible`、`speechProviders['openai-compatible'].baseUrl=http://127.0.0.1:23901`、`apiKey` 长度 64；`GET /api/plugins/voice-glossary` → `status=enabled`、`featureEnabled=true`、快照存在（含 `whisper`/`openaiCompatible`/`capturedAt`）；`GET http://127.0.0.1:23901/healthz` → **200** `{"ok":true,"featureEnabled":true,"state":"enhanced","glossary":"ok","upstream":"dashscope"}`；`GET /api/plugins/ui-host` 状态栏文案 = **术语库增强** |
+| 06:56:25.645Z（14:56:25）T1 转写（付费 1 次） | `POST /api/speech/transcribe?language=zh` + `spikes/spike3/T1.wav` 裸字节 → **200**，2249 毫秒，文本「帮我核对一下Magpie和Alma的配置，再通知祺元、洛柯和璇枢明天上午10点开会。」，Magpie/Alma/祺元/洛柯/璇枢 **5/5 命中**。`voice-glossary.log` 第 15 行：`ts 06:56:25.645Z, audioMs 9075, model qwen-audio-3.1-asr-flash, tier enhanced, hotwords 5, superHotwords 1, localMs 2242, upstreamMs 2238, inputTokens 129, outputTokens 28, degraded false, errorCode null, upstream dashscope, durationSeconds 9, audioTokens null` |
+| 06:56:32.901Z（14:56:32）停用命令 | `native.log` 第 46600–46601 行：`proxy POST /api/plugins/execute-command` + `2026-12-27T06:56:32.901Z POST /api/plugins/execute-command`（`voice-glossary.disable`）→ 返回 `{"ok":true,"restored":true,"settingsRestored":true,"warning":null}`；回读 `whisper.provider=dashscope`、`openai-compatible=null`、`dashscope.apiKey` 长 115 未变、插件 `featureEnabled=false`、快照 `null`、23901 连接被拒、状态栏回 `未启用` |
+
+**结论与判据对照**：重启后热词增强链路自动恢复（`provider`/`baseUrl`/本地 token/快照/端口/状态栏全在，且不是靠任何命令触发，纯随启动自恢复），转写命中 5/5，符合 AC7。时间口径如实说明：**只记录了一个检查点**——启动后约 23 秒、**后端就绪后约 15 秒**；插件激活日志在服务就绪后数秒内、无 error；未做秒级轮询，因此「15 秒内」是按「后端就绪 → 生效检查点」这个口径成立的，严格意义上的秒级上界未测。
+
+**启动竞态修复 `c3ae082` 在真机重启中生效**：重启后不再出现上午那种「错误：读不到 Alma 设置」状态——`native.log` 里 `[Plugin:voice-glossary] 激活时读不到 Alma 设置` 共出现 5 次，全部在旧进程中（第 1568、2381、2673、2888、3179 行），**本次重启（第 45930 行之后）0 次**，也没有「启动期复查仍读不到 Alma 设置」的 warn；状态栏文案是 `术语库增强` 而不是错误文案。复核时插件与仓库 `HEAD=c3ae082` 逐字节一致，缓存 bundle `27ca1347ca529964.mjs` 里能找到该修复的日志字符串，`node --test tests/` 125 项全绿（含 6 项启动竞态回归）。
+
+**上午那轮已有的代理验证仍然成立**：`refresh` 同样走 `dispose → activate`，`activate` 的 `featureEnabled=true` 分支被完整执行——先绑端口、自检 `GET /healthz`（不调上游、不花钱）、`PUT` 对齐、回读确认，随后状态栏 `术语库增强`、`/healthz` 通过、转写 5/5 命中（见 AC5 的 B2 段）。它现在只作为补充证据，AC7 的正式结论来自上面这次真机冷启动。
 
 ### AC8 —— 端口被占用时启用命令失败（通过）
 
@@ -212,7 +236,9 @@
 
 ---
 
-## 付费调用清单（真实百炼，共 15 次）
+## 付费调用清单（真实百炼，共 17 次）
+
+上午那轮 15 次（#1–#15），下午 AC7 真机复验 2 次（#16–#17）。下午复验本身没有新增调用：「启用前置校验」是用户为复验准备现场执行启用命令时的 1 次，#17 是 AC7 的 T1 转写 1 次；本轮我的只读复核（`/api/health`、`/api/settings`、`/api/plugins/voice-glossary`、`/api/plugins/ui-host`、`/healthz` 探测、读日志）**0 次**付费。
 
 | # | 触发 | 时刻（UTC） | 链路 | 依据 | 计费 |
 | --- | --- | --- | --- | --- | --- |
@@ -227,34 +253,35 @@
 | 13 | 停用 → 再启用后转写（B1 回归） | 03:54:55 | 主链路，5 热词 | 日志第 12 行 | ✔ |
 | 14 | 停用插件后转写（AC6） | ≈03:55:0x | dashscope 通道 | 无插件日志 | ✔ |
 | 15 | 重新启用插件后转写（AC6） | 03:55:37 | 主链路，5 热词 | 日志第 13 行 | ✔ |
+| 16 | 启用命令前置校验（下午复验准备现场） | 06:33:18（14:33 本地） | 主链路（1 秒静音 WAV，上游 400 `ASR_RESPONSE_HAVE_NO_WORDS`，按设计属连通通过） | 日志第 14 行 | ✔ |
+| 17 | AC7 重启后 T1 转写 | 06:56:25（14:56 本地） | 主链路，5 热词（`tier=enhanced, hotwords=5, superHotwords=1`） | 日志第 15 行 | ✔ |
 
-- 日志行号指 `~/.config/alma/voice-glossary/logs/voice-glossary.log` 当前的 13 行（第 1–3 行是验收开始前就存在的历史行）。
-- 成本估算（按实测 3 的单价）：7 次增强调用（9 秒音频、5 热词，input≈129、output≈28 tokens）合计 ≲ 0.0005 美元；3 次启用校验返回 400（1 秒静音）成本可忽略；5 次 `qwen3-asr-flash` 调用按实测 3 的 0.000288 美元/次 ≈ 0.0014 美元。**总计 ≲ 0.002 美元（约 0.015 元）**，远低于 25 次上限。
+- 日志行号指 `~/.config/alma/voice-glossary/logs/voice-glossary.log` 当前的 15 行（第 1–3 行是验收开始前就存在的历史行；第 14–15 行是下午复验新增）。
+- 成本估算（按实测 3 的单价）：**8 次**增强调用（9 秒音频、5 热词，input≈129、output≈28 tokens）合计 ≲ 0.0006 美元；**4 次**启用校验返回 400（1 秒静音）成本可忽略；5 次 `qwen3-asr-flash` 调用按实测 3 的 0.000288 美元/次 ≈ 0.0014 美元。**总计 ≲ 0.002 美元（约 0.015 元）**，17 次 / 25 次上限。
 - 未产生付费调用的操作：`GET /api/plugins/ui-host`、面板消息（refresh/add/update/remove/import/export）、导出、导入、`POST /api/plugins/refresh`（只绑端口 + `GET /healthz`）、插件停用/启用（`activate` 只做 `GET /healthz`）、AC8 端口冲突（绑定失败即止）、AC10 的 2100 条截断检查。
 
 ---
 
 ## 未验证项与人工步骤
 
+> **2026-12-27 下午更新**：AC7 已在真机重启复验中通过，**从本清单移除**（证据与时间见 AC7 小节）。剩下未验证的只有下面 3 类，都不影响现状下的 AC 通过结论。若以后想让 AC7 的「15 秒上界」变成严格测量，可在某次重启时做秒级轮询（每 1–2 秒探一次 `/healthz` 与状态栏文案，记下首次回到 `enhanced`/`术语库增强` 的时刻），这属于加固而非补齐。
+
 1. **AC4 / AC9 哨兵 / AC10 请求体（受 `ALMA_VOICE_GLOSSARY_UPSTREAM` 与 `DASHSCOPE_API_KEY` 限制）**——需在**重启 Alma 前**设好环境变量：
    - 写一个只绑 `127.0.0.1:<port>` 的桩服务：按请求体 `model` 分流——`qwen-audio-3.1-asr-flash` 返回 500（AC4 第一段）、`qwen3-asr-flash` 返回 200 与一段文本；把收到的 `parameters.vocabulary` 原样落盘（AC10）。
    - 关闭 Alma，设置 `ALMA_VOICE_GLOSSARY_UPSTREAM=http://127.0.0.1:<port>`（AC9 另加 `DASHSCOPE_API_KEY=sk-sentinel-voice-glossary`），重新启动 Alma，再执行启用命令。
    - 期望：状态栏 tooltip 追加「（测试上游）」、日志 `upstream=stub`；桩 500 → 转写返回非空文本且状态栏 `直连降级（无热词）`；桩改 401 → 本地返回非 2xx、日志 `errorCode=401`、不返回空文本；检索术语库/日志/`native.log` 找不到 `sk-sentinel-voice-glossary`；检查桩落盘的 `vocabulary` 键数 ≤ 2000、值为 50 的键 ≤ 50。
    - 收尾：删掉环境变量再启动 Alma，确认日志 `upstream=dashscope`。
-2. **AC7（重启后 15 秒内仍生效）**——需要重启 Alma：
-   - 先执行启用命令，确认状态栏 `术语库增强`、`/healthz` 通过；退出并重新启动 Alma，从服务端可达开始计时，15 秒内重复检查：`GET /api/settings` 的 `whisper.provider === "openai-compatible"`、`GET http://127.0.0.1:23901/healthz` 返回 `ok:true`、`GET /api/plugins/ui-host` 的状态栏文本为 `术语库增强`、用 T1 在 Alma 界面语音输入一次并确认包含 5 个目标写法。
-   - 同时记录桌面客户端 5 项待实测（`PUT /api/settings` 生效延迟、是否强制 `apiKey` 非空、客户端单次转写超时、真实录音格式与请求头、正常退出是否调用 `dispose`）。
-3. **AC2 的 T2 资产**——需要合成或提供一段朗读含 `Magpie` 的 16 kHz 单声道 WAV，并先确认 `qwen3-asr-flash` 基线把它转写成 `make pie`，然后按 AC2 原文重跑：面板新增 `Magpie`（权重 4）→ 不重启 → 转写 → 文本含 `Magpie`。
-4. **桌面端人工项**（本轮用 ws 宿主通道驱动面板消息，等价于面板按钮发出的消息，但没有真人点过界面）：在 Alma 桌面端打开术语库面板，人工核对增删改、权重下拉、超级热词开关、启用开关、导入路径输入框、损坏横幅、超过 500 条时的提示、状态栏四态与 tooltip。
+2. **AC2 的 T2 资产**——需要合成或提供一段朗读含 `Magpie` 的 16 kHz 单声道 WAV，并先确认 `qwen3-asr-flash` 基线把它转写成 `make pie`，然后按 AC2 原文重跑：面板新增 `Magpie`（权重 4）→ 不重启 → 转写 → 文本含 `Magpie`。
+3. **桌面端人工项**（本轮用 ws 宿主通道驱动面板消息，等价于面板按钮发出的消息，但没有真人点过界面）：在 Alma 桌面端打开术语库面板，人工核对增删改、权重下拉、超级热词开关、启用开关、导入路径输入框、损坏横幅、超过 500 条时的提示、状态栏四态与 tooltip；同时顺手记录桌面客户端 5 项待实测（`PUT /api/settings` 生效延迟、是否强制 `apiKey` 非空、客户端单次转写超时、真实录音格式与请求头、正常退出是否调用 `dispose`）——这 5 项原来跟在 AC7 的人工步骤后面，AC7 通过后仍属未验证，一并挪到这里。
 
 ---
 
 ## 发现的问题
 
-没有发现阻断级或功能缺陷（round 1 的 B1/B2、round 2 的 N1 都已在真实进程里做过回归）。以下是三条观察，均不影响 AC 结论，**未修改任何代码**：
+没有发现阻断级或功能缺陷（round 1 的 B1/B2、round 2 的 N1 都已在真实进程里做过回归；round 3 的启动竞态修复 `c3ae082` 已在 2026-12-27 下午的真机重启里生效——重启后 0 次「读不到 Alma 设置」，见 AC7）。下午复验未发现新问题。以下是三条观察，均不影响 AC 结论，**未修改任何代码**：
 
 1. **Nit（日志口径易误读）** 启用前置校验用的是内置 1 秒静音 WAV，上游对它返回 400 `ASR_RESPONSE_HAVE_NO_WORDS`；按设计「其他 4xx 视为连通通过」，启用成功，但元数据日志里这一次成功校验记的是 `errorCode: 400`。
-   - 复现：任意一次成功启用后看 `logs/voice-glossary.log` 的 `event=enableCheck` 行（本轮第 4、10、11 行都是 `errorCode:400`）。
+   - 复现：任意一次成功启用后看 `logs/voice-glossary.log` 的 `event=enableCheck` 行（第 4、10、11 行以及下午复验的第 14 行都是 `errorCode:400`）。
    - 影响：只看日志的人（或按 `errorCode` 非空的判据）会把成功启用读成失败；建议在技术设计日志表里写明「enableCheck 的 errorCode 是上游原始状态码，400 属正常通过路径」，或给该行加 `passed:true`。（严重级别：Nit）
 2. **Nit（状态栏 tooltip 一帧滞后）** 启用成功时，状态栏先广播 `text=术语库增强` 但 tooltip 仍是上一次的错误文案，下一次广播才同步成正常 tooltip。
    - 复现：先制造一次端口冲突（状态栏 `错误：端口 23901 被占用`），再正常启用；`plugin_statusbar_update` 的第一次广播里 `text` 与 `tooltip` 不一致。
@@ -285,9 +312,29 @@
 | `glossary.json` | 5 条，sha16 `d35aa31006466200` | 5 条，与验收前备份**逐字节相同** | 一致 |
 | `exports/` | 空 | 空（AC11 产生的导出文件已删除，内容已记录在 AC11 证据里） | 一致 |
 | 插件目录 | 9 个文件 | 9 个文件，与仓库字节一致，无多余文件 | 一致 |
-| 元数据日志 | 3 行 / 646 字节 | 13 行 / 3357 字节 | **未回滚**：新增的 10 行是本次验收真实产生的元数据记录（含 3 次启用校验与 7 次增强转写），保留作为证据；如需恢复原状，删掉第 4–13 行即可 |
+| 元数据日志 | 3 行 / 646 字节 | 13 行 / 3357 字节 | **未回滚**：新增的 10 行是本次验收真实产生的元数据记录（含 3 次启用校验与 7 次增强转写），保留作为证据；如需恢复原状，删掉第 4–13 行即可（下午复验又追加了第 14–15 行，见下表） |
 
-未重启、未退出、未 kill Alma；未触碰 Magpie；未使用任何 OpenAI/GPT/Codex 服务；未改任何源码与既有文档；未 commit。仓库只新增本文件。验收过程中的临时文件（脚本、抓取的状态、损坏 JSON 样本、原始 `glossary.json` 备份）都在 `C:\Users\17480\AppData\Local\Temp\vg-verify\` 与系统临时目录，未进仓库。
+上午那轮未重启、未退出、未 kill Alma（下午的 0.4.3125 重启是用户自己做的，见下一小节）；全程未触碰 Magpie；未使用任何 OpenAI/GPT/Codex 服务；未改任何源码与既有文档；未 commit。仓库只新增本文件。验收过程中的临时文件（脚本、抓取的状态、损坏 JSON 样本、原始 `glossary.json` 备份）都在 `C:\Users\17480\AppData\Local\Temp\vg-verify\` 与系统临时目录，未进仓库。
+
+### 2026-12-27 下午复验后的结束状态（只读复核，UTC 06:57–06:59）
+
+Alma 这次是**用户**升级并重启的（0.4.3077 → 0.4.3125，14:55:46 启动，pid 22408），本轮我没有重启它；复验收尾由主控执行了 `voice-glossary.disable`，我随后只读复核（证据 `recheck-ac7.json`、`recheck-ac7.mjs`）：
+
+| 检查项 | 值 | 结论 |
+| --- | --- | --- |
+| Alma | `0.4.3125`（`/api/health` → `version=0.4.3125, goVersion=0.4.3125`，pid 22408）运行中 | 复验后未再重启 |
+| `whisper.provider` | `dashscope`（`whisper={enabled:true, model:"small", language:"zh"}`） | 与验收前一致 |
+| `speechProviders['openai-compatible']` | `null` | 与验收前一致 |
+| `speechProviders.dashscope` | 键 `apiKey`/`sttModel`/`region`，`apiKey` 长 115（未变，未打印） | 一致 |
+| 插件 | `status=enabled`，`featureEnabled=false`，`settingsSnapshot=null`，`localToken` 仍在 | 保持已安装且增强已停 |
+| 23901 | `/healthz` → `ECONNREFUSED` | 不监听 |
+| 状态栏 | `未启用`（tooltip：`未启用\n上游：百炼\n日志：…\logs\voice-glossary.log`） | 与验收前一致 |
+| `glossary.json` | 5 条（Magpie/Alma/祺元(superHot)/洛柯/璇枢，权重 4 全启用），sha16 `d35aa31006466200` | 与验收前**逐字节相同** |
+| `exports/` | 空 | 干净 |
+| 插件目录 | 9 个文件，与仓库 `HEAD=c3ae082` 逐字节一致 | 干净 |
+| 元数据日志 | 15 行 / 3840 字节 | 第 14 行为启用校验（06:33:18）、第 15 行为 AC7 的 T1 转写（06:56:25），均为本次复验真实元数据，按证据保留 |
+
+复验轮未新增任何垃圾文件：`%TEMP%\vg-verify\` 只多了 `recheck-ac7.mjs` 与 `recheck-ac7.json`；仓库只改本文件。
 
 ## 证据目录索引
 
@@ -298,4 +345,7 @@
 - 转写：`ac1-enhanced.json`、`ac1-disabled.json`、`ac3.json`、`ac2.json`、`ac2-add.json`、`ac5-refresh-disable.json`、`ac5-reenable.json`、`ac6.json`、`ac6-b.json`
 - 面板与术语库：`ac11-export.json`、`ac11-out.json`、`import-corrupt-out.json`、`import-again-out.json`、`ac10-out.json`、`glossary-original.json`（验收前词库原文）
 - 安全扫描：`scan-out.json`
-- 脚本（可复跑）：`state.mjs`、`cmd.mjs`、`watch-cmd.mjs`、`transcribe.mjs`、`panel.mjs`、`plugin-op.mjs`、`cmp-install.mjs`、`ac8.mjs`、`ac11.mjs`、`ac10-panel.mjs`、`ac3-edit.mjs`、`restore-glossary.mjs`、`scan.mjs`、`lib.mjs`
+- 下午复验（AC7，只读）：`recheck-ac7.json`（当前设置/插件状态/`/healthz` 的脱敏快照）
+- 脚本（可复跑）：`state.mjs`、`cmd.mjs`、`watch-cmd.mjs`、`transcribe.mjs`、`panel.mjs`、`plugin-op.mjs`、`cmp-install.mjs`、`ac8.mjs`、`ac11.mjs`、`ac10-panel.mjs`、`ac3-edit.mjs`、`restore-glossary.mjs`、`scan.mjs`、`lib.mjs`、`recheck-ac7.mjs`
+
+AC7 复验的原始证据不在证据目录，而在 Alma 自己的日志里（均由本轮只读复核）：`%APPDATA%\alma\lifecycle.log`（06:53:27 quit / 06:55:46 launch pid=22408 v=0.4.3125）、`%APPDATA%\alma\logs\native.log`（第 45958、45961、45976、46021–46023、46026、46065–46070、46477、46600–46601 行）、`~/.config/alma/voice-glossary/logs/voice-glossary.log`（第 14、15 行）。
