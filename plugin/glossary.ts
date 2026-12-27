@@ -395,6 +395,23 @@ export function mergeMutatedEntries(slots: RawSlot[], next: GlossaryEntry[]): un
   return out;
 }
 
+/**
+ * 统计磁盘上「读盘会跳过、但术语与给定术语相同」的违规原始条目数量。
+ * 面板删除合法词条时用它如实提示：同名的违规条目按「不删别人写的东西」原样留在文件里。
+ */
+export function countInvalidSameTerm(file: string, term: string): number {
+  const raw = readRawEntries(file);
+  if (!raw.ok) return 0;
+  const key = termKey(term);
+  let count = 0;
+  for (const item of raw.entries) {
+    if (normalizeEntry(item, "skip").ok) continue;
+    const rawTerm = typeof item === "object" && item !== null && !Array.isArray(item) ? (item as Record<string, unknown>).term : undefined;
+    if (typeof rawTerm === "string" && rawTerm.trim() !== "" && termKey(rawTerm) === key) count += 1;
+  }
+  return count;
+}
+
 function corruptGlossaryError(): Error {
   const error = new Error("glossary_corrupt") as Error & { code?: string };
   error.code = "glossary_corrupt";

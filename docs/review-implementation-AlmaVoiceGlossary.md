@@ -165,3 +165,137 @@
 4. **M3 / M5**（补编排层测试与 6 类流水线用例），之后进入 `vibe-verify` 跑 AC1–AC11。
 
 以上 B1 与 B2 建议修完并补测后，再进入验收阶段；其余 Major 可以与验收并行，但 M2 和 M4 会影响 AC3 与 AC8 的验收口径，建议一起修。
+
+---
+
+## 复审（round 2）
+
+- 复审对象：`e6b56f2`（相对 round 1 的 `deec05b` 只有一个提交，17 个文件 +2122/-197）
+- 复审日期：2026-12-27
+- 复审方式：不看实现者的结论，逐文件读 diff 与修复后的完整代码；跑单测两遍；用写在仓库外的独立复现脚本重跑 B1/B2/M2，并额外探测「停用恢复失败」这条它们没测的路径；核对新注入点的生产默认值、测试是否碰真实数据目录与真实百炼端点。未改任何源码、未安装/卸载插件、未调用真实百炼、未改 Alma 设置。
+
+| 复审检查 | 结果 |
+| --- | --- |
+| `node --test tests/` | **115 项全部通过**（约 3.0 秒），连跑两次结果一致；`node --test tests/main.test.ts` 单跑 20 项通过 |
+| 独立复现 B1（`enable → transcribe → disable → enable → transcribe`） | 第 2 次转写 **200**，状态栏「术语库增强」，`whisper.provider=openai-compatible`（round 1 同脚本是 503 `busy`） |
+| 独立复现 B2（`enable → dispose → 新实例 activate → disable`） | dispose 后 `provider=dashscope / openai-compatible=null / 快照保留 / featureEnabled=true`；重新 activate 后停用 `settingsRestored=true`，最终 `provider=dashscope`、`openai-compatible=null`、快照清空 |
+| 独立复现 M2（外部违规词条 + 面板写盘） | 新增后文件为 `["Magpie","手动加的词","Alma"]`，权重 10 原样保留 |
+| 独立探测 N1（停用时恢复设置失败 → 再启用） | **发现新缺陷**：好快照被脏快照覆盖，随后停用把脏快照「成功」写回（详见下文 N1） |
+| 真实数据目录是否被测试写过 | `~/.config/alma/voice-glossary/logs/voice-glossary.log` 的 mtime 仍是我复审开始前的 `2026-12-27 11:31:48`，本轮所有测试运行都没有写它 |
+
+## 逐条复核
+
+| 编号 | 结论 | 修复点与验证证据 |
+| --- | --- | --- |
+| **B1** | **已修复** | `plugin/server.ts:356-360`（信号量从常量改成 `let`）+ `plugin/server.ts:860`（`start()` 发现 `isClosed` 就重建）+ `plugin/server.ts:905-910 / 934-937 / 941-944`（`stop()` 全程受预算截断）。回归用例 `tests/server-pipeline.test.ts:757`（`stop → start → 转写 200`，并断言没有 `closing` 错误码、`inflight()` 可继续用）与 `tests/main.test.ts:466`（启用→停用→再启用）。这两条在旧代码上必然红（旧 `acquire()` 直接命中 `ClosedError` → 503）。我的独立复现同样 200。无新问题：`start()` 失败路径、`stop()` 时 `srv === null` 的早退路径都会让下一次 `start()` 正确重建。 |
+| **B2** | **已修复** | `plugin/main.ts:986-1017`（`dispose` 恢复后不再 `persistSnapshot(null)`）、`plugin/main.ts:272-283`（`ensureSnapshot`）、`plugin/main.ts:469`（重新对齐分支补抓）、`plugin/main.ts:879`（`activate` 补抓）、`plugin/main.ts:523-524`（只有停用成功恢复、或确认没指向本插件时才清快照）。回归用例三条（`tests/main.test.ts:617 / 659 / 678`）。**但有残余缺陷 N1**（见下）。 |
+| **M1** | **已修复** | `plugin/main.ts:982-984`（`deadline` / `remaining()` / `budgetFor()`）、`1007-1012`（读设置与恢复各按剩余预算收紧）、`1018-1022`（`server.stop({ budgetMs: max(200, remaining()) })`），`plugin/server.ts:905-910 / 934 / 941` 让 `stop()` 自身也被预算截断。最坏 `1500 + 1500 + 1000 ≈ 4000ms < 5000ms`；顺带把 `stop()` 默认最坏从 4400ms 压到 2400ms。用例 `tests/main.test.ts:889`（预算 700 / 设置超时 400 / 挂着在途请求，断言 `<1600ms`，实测 761–772ms；旧代码此路径会跑到 3000ms+）。 |
+| **M2** | **已修复** | `plugin/glossary.ts:306-338`（`readRawEntries`，不做词条校验）、`349-364`（`classifyRawEntries`：合法 / 违规 / 重名三类槽位）、`364-401`（`mergeMutatedEntries`：按原始槽位合并、顺序不变、违规条目原样写回）、`410-421`（`mutateGlossary` 合并 + `JSON.stringify` 相等则不写盘）。用例 `tests/glossary.test.ts:309 / 363 / 399` 与 `tests/main.test.ts:760`。我另外核对了「有效词条上的外部未知字段」不会因为整份重写而丢（`normalizeEntry` 用 `...source` 保留，`plugin/glossary.ts:110-127`）。 |
+| **M3** | **已修复** | 新增 `tests/main.test.ts`（20 项）：假 context + 复刻深合并语义的回环 `/api/settings` + 回环桩上游，覆盖未启用、启用成功、端口占用、启停循环、用户改道、重新对齐、上游 401、写入失败回滚、回滚也失败、B2 三种、面板增删改与非法输入、损坏拒写、导入导出、`dispose` 释放与预算。注入点 `plugin/main.ts:88-100` 我逐个核对了默认值（`process.env`/`PORT`/`GLOSSARY_FILE`/`LOG_FILE`/`EXPORTS_DIR`/`DATA_DIR`/`SETTINGS_TIMEOUT_MS`/`DISPOSE_BUDGET_MS`），生产调用 `activate(context)` 全部取默认，**没有改变生产行为**；`HOST` 仍固定 `127.0.0.1`（`plugin/main.ts:211`）。所有 `mutateGlossary` / `readGlossary` / `exportGlossary` / `appendLogLine` 都已显式传注入路径（我 grep 过 `plugin/main.ts`，无裸调用）。 |
+| **M4** | **已修复** | `plugin/main.ts:378-385`（三档 `failureNotice`）、`394-401`（`rollbackEnable` 返回三档结局）、`449-455`（重新对齐 + 上游不通 → `kept-running`，不关服务）、`439-443`（端口占用且原本启用 → 先回滚再定结局）。用例 `tests/main.test.ts:598`（重新对齐失败后 `/healthz` 仍 ok、设置仍指向本插件、通知不再写「保持原通道」、停用仍能恢复）与 `:531`（首次启用 401 仍写「保持原通道」）。裁定见下文①。 |
+| **M5** | **已修复** | `tests/server-pipeline.test.ts` 新增：429 不降级（553）、403 不降级（570）、超时且预算不足不降级 → 504（587）、超时后预算够就降级且日志 `hotwords=0`（605）、`Content-Length` 413（659）、chunked 累计 413（679）、并发 1 / 队列 1 → 503 busy（703）、客户端断开中止在途上游 + 日志 `client_closed`（730）、`/healthz` `glossary:corrupt`（537）、`stop → start`（757）、`stop({budgetMs})`（787）。env 接线这条也补上了：`resolveUpstreamEndpoint` 在 `tests/main.test.ts:277` 做兜底断言（label 必须是 `stub`），「启用成功」用例另断言返回值与 `/healthz` 的 `upstream === "stub"` 以及日志里的 `upstream` 字段。 |
+
+### Minor（round 1 的 13 条）
+
+| # | 结论 | 说明 |
+| --- | --- | --- |
+| 1 `enabled` 缺省 true | 接受（保留行为 + 记档） | 行为未改（`plugin/glossary.ts:111`），`MEMORY.md` 决策里写明了「沿用宽松默认、没改成缺失即跳过」。符合我原来「二选一、记一句」的建议。 |
+| 2 启用/停用互斥 | 已修复 | `plugin/main.ts:157 / 408 / 509`：`mutating` 守卫同时覆盖 enable 与 disable，且 `runDisable` 补了 `try/finally` 与 `postPanelState()`（旧代码里停用失败时不会推面板状态）。 |
+| 3 `extractText` trim | 已修复 | `plugin/upstream.ts:263-273` 改走 `joinSegments`（每段 `trim()`、按中日韩规则决定插空格）；用例 `tests/upstream.test.ts:226` 三条断言覆盖英文、中文、中英混排。 |
+| 4 降级成功日志 hotwords | 已修复 | `plugin/server.ts:695-701`：`tier === "enhanced"` 记真实注入数，`tier === "fallback"` 记 0；失败日志（`tier=none`）仍记主链路尝试注入的数量。裁定见下文②。 |
+| 5 空 env 不 warn | 已修复 | `plugin/upstream.ts:31-49`：只有「没设这个变量」才静默回退；空串 / 纯空白给「为空，已忽略」，其他给「不是回环地址，已忽略」。用例 `tests/upstream.test.ts` 空串与纯空白两条。 |
+| 6 损坏备份无界 | 已修复 | `plugin/glossary.ts:230-247`：`Set` 换成有界数组（上限 32，FIFO）。 |
+| 7 原子写健壮性 | 已修复 | `plugin/glossary.ts:259-291`：写失败与改名失败都 `unlinkSync` 临时文件并抛出原始错误，改名后尽力 `fsync` 目录。用例 `tests/glossary.test.ts:279`（把目标路径做成目录造 `rename` 失败，断言不留 `.tmp-` 且目标未被破坏）。 |
+| 8 `parseImportText` 的 `[` 前缀 | 已修复 | `plugin/glossary.ts:452-489`：`{` 必须先解析成 JSON（失败整次拒绝）；`[` 先试 JSON 数组，失败回落按行纯文本。 |
+| 9 `install.mjs` 不清理旧文件 | 已修复 | `scripts/install.mjs:36-44` 先删「目标目录里仓库已不存在的文件」并打印清单。只删普通文件、不递归。**未运行**（本轮不装/卸插件），仅静态核对。 |
+| 10 未用常量 | 已修复（留 1 个 Nit） | `GLOSSARY_DIR` 现在被 `DATA_DIR` 引用（`constants.ts:46-47`）、`UPSTREAM_TIMEOUT_CAP_MS` 现在被 `plugin/server.ts:351` 引用、`PROTECTED_FIELDS` / `GLOSSARY_KNOWN_FIELDS` 已删。仅剩 `STATUS_TEXT_PORT_BUSY`（`constants.ts:77`）导出后无人引用 → N4。 |
+| 11 超时预算分档 | 接受（已加注释） | `constants.ts:18-21` 注明「取默认档（T ≥ 20 秒），等桌面端量到 T 后再按设计表收紧，单次超时不超过 CAP」。 |
+| 12 `activate` 覆盖用户通道 | 接受（已加可见日志） | `plugin/main.ts:890-897`：`whisper.provider` 从非 `openai-compatible` 改成 `openai-compatible` 时写一条 `info` 日志。行为未变（仍是设计要求的对齐）。 |
+| 13 `checkUpstream` 没注入 `fetchImpl` | 已修复 | `plugin/main.ts:317` 传 `fetchImpl`。 |
+
+## 新发现问题
+
+### N1（Major）`runEnable` 的首次启用分支无条件覆盖快照，会把「停用恢复失败后唯一的好快照」换成指向本插件的脏快照，此后停用反而「成功恢复」成打不通的端口
+
+- 位置：`plugin/main.ts:461-467`（`if (!wasEnabled)` 分支，`await persistSnapshot(captureSnapshot(before.settings, now()))` 无条件覆盖）；对照 `plugin/main.ts:523-524`（停用时恢复失败**故意**保留快照，注释写着「恢复失败要留着，下次停用/激活还能再试」）、`plugin/main.ts:272-283`（`ensureSnapshot` 已经有「当前设置指向本插件时不要抓脏快照」的口径，但这个分支没走它）。
+- 触发（三种，最后收敛到同一个状态）：①停用命令的恢复 PUT 失败（Alma 设置接口 5xx / 超时）；②`activate` 的 `abandonActivate` 恢复了脏指向但 PUT 失败；③启用流程在 `PUT` 成功后、`persistFeatureEnabled(true)` 之前被打断（崩溃/被杀）。三者都留下：`featureEnabled=false`、全局设置仍指向 `127.0.0.1:23901`、快照仍是启用前的原值（好快照）。
+- 后果：用户这时点「启用」（不必重启 Alma，`activate` 的自愈分支就不会跑），`wasEnabled=false` → 第 6 步把好快照覆盖成 `{whisper.provider: "openai-compatible", openaiCompatible: {baseUrl: "http://127.0.0.1:23901", apiKey: <本地 token>}}`。再点「停用」，恢复 PUT **成功**，于是全局设置被写回这个脏快照：`whisper.provider=openai-compatible`、`baseUrl` 指向已关闭的端口、`featureEnabled=false`，插件还通知「语音术语库增强已停用，识别通道已恢复」。原 provider 值（`dashscope`）永久丢失，Alma 每次语音输入 502，直到用户手工到 Alma 语音设置里切回 dashscope——这正是 B2 要消灭的结尾。
+- 复现（仓库外脚本，`FAIL_PUT` 一次）：
+  ```
+  停用（恢复 PUT 失败）: restored=false, warning="HTTP 500", provider=openai-compatible,
+                         snapshotStillGood=true, featureEnabled=false
+  再次启用:              ok=true
+  启用后的快照:          whisper.provider=openai-compatible, openaiCompatible.baseUrl=http://127.0.0.1:52807,
+                         dirtySnapshot=true（原好快照的 whisper.provider 是 dashscope）
+  再次停用:              restored=true, provider=openai-compatible, openaiCompatible.baseUrl=http://127.0.0.1:52807
+  ```
+- 说明：这不是本次修复**新引入**的（旧代码第 6 步同样是无条件覆盖），但它与本次新增的 `ensureSnapshot` 口径不一致，而且直接抵消了 round 2 在停用侧刚立的规矩（「恢复失败要留着」）。现有 115 项测试没有覆盖这条路径。
+- 建议修法（约 6 行，与 `ensureSnapshot` 同口径）：
+  ```ts
+  if (!wasEnabled) {
+    const before = await readSettings();
+    if (!before.ok) { await server.stop(); return fail(STATUS_TEXT_SETTINGS_UNREADABLE, "settings_unreadable", "untouched"); }
+    if (snapshot && isLocalPointer(before.settings, localBaseUrl)) {
+      // 上一次停用/激活的恢复没成功，设置还指向本插件：这份旧快照是唯一的原值，不能被脏值覆盖
+      safeLog("warn", "启用：当前全局设置已指向本插件且已有快照，保留旧快照");
+    } else {
+      await persistSnapshot(captureSnapshot(before.settings, now()));
+    }
+  }
+  ```
+  并补一条回归测试：「`failPutTimes=1` 让停用的恢复失败 → 再次启用 → 断言快照仍指向 `dashscope` → 再次停用 → 断言 `whisper.provider === "dashscope"`」。
+
+### N2（Minor）端口占用且原本启用着、回滚又失败时，通知写着「本地服务继续运行」，但这条路径本地服务根本没起来
+
+- 位置：`plugin/main.ts:439-443`（`start()` 失败的 EADDRINUSE 分支 → `rollbackEnable(true)`）→ `plugin/main.ts:397-399`（恢复失败返回 `kept-running`）→ `plugin/main.ts:380-382`（文案固定为「本地服务继续运行，全局设置仍指向本插件」）。
+- 原因：`kept-running` 的文案是按 `rollbackEnable` 的入参写的，没考虑「服务本来就没在监听」这种情况。此时全局设置确实仍指向本插件（用户语音 502 是真的），但「本地服务继续运行」是假话，用户可能以为服务还在、只是上游不通。
+- 建议：给 `kept-running` 再拆一档（或在 `failureNotice` 里加 `serviceListening` 参数），文案改成「全局设置仍指向本插件，本地服务未在监听」；同时把这条也断言进 `tests/main.test.ts`。触发条件与 N1 同族（要连续两次失败），故列为 Minor。
+
+### N3（Nit）同名违规词条与被删的合法词条并存时，删掉合法词条后违规词条留下
+
+- 位置：`plugin/glossary.ts:364-401`（`mergeMutatedEntries`：`invalid` 槽位永远原样保留，不看 `nextKeys`）。
+- 复现：文件里 `[{term:"Alma",weight:10},{term:"Alma",weight:3}]`，面板删除「Alma」后文件剩 `[{term:"Alma",weight:10}]`。功能上无害（读盘仍 skip，不进 vocabulary），但面板提示「已删除「Alma」」而文件里还有一条同名条目，验收时若直接 grep 文件会困惑。
+- 建议：面板删除反馈里补一句「另有 N 条同名条目因违规被跳过，未删除」，或在技术设计的「写盘合并」段落里记一句这个语义。
+
+### N4（Nit）`STATUS_TEXT_PORT_BUSY` 导出后无人引用
+
+- 位置：`plugin/constants.ts:77`。`portBusyText(port)` 已经接管了所有用法（`plugin/main.ts:438 / 850`）。建议删掉这个常量，或至少注明只作兼容保留。
+
+### N5（Nit，文档一致性）技术设计第 308 行与实现有偏差
+
+- `docs/TechDesign-AlmaVoiceGlossary-MVP.md:308` 写「`featureEnabled` 已为 true 时走重新对齐分支，不重存快照」，实现的 `ensureSnapshot` 在快照**缺失**时会补抓（`plugin/main.ts:469 / 879`）。行为是对的（正是 B2 的修复），建议把设计那句补成「不重存快照；快照缺失时按当前设置补抓一次，已有快照不覆盖，当前设置已指向本插件时只 warn 不抓」。同理建议把日志字段口径（降级成功时 `hotwords/superHotwords` 记 0）同步到设计的日志表，免得验收按文档断言时对不上。本轮我不改其他文档。
+
+## 对实现者 4 个拿不准点的裁定
+
+1. **M4 选「重新对齐启用失败保持本地服务运行 + 如实通知」——同意，并建议顺手修 N2。** 全局设置本来就指向本插件，此时把端口关掉只会把本来还能用的本地服务也停掉（叠加 B1 修复前的 503 陷阱，代价更大）。保持运行 + 如实通知 + 停用命令仍可恢复，语义与 PRD「关键失败状态」一致，也让「设置指向哪里」与「服务在不在」不再自相矛盾。唯一要补的是 N2 那段文案。
+2. **降级成功日志 `hotwords`/`superHotwords` 记 0——同意。** 字段语义收紧为「**这次成功响应**对应的请求实际带了多少热词」，`tier=enhanced` 记真实值、`tier=fallback` 记 0，失败日志（`tier=none`）仍记主链路尝试注入的数量。读日志的人不会再看到「带了 200 个热词还降级了」。建议把这条口径写进技术设计的日志字段表（N5）。
+3. **`mutateGlossary` 重名条目「跟着主条目一起留/删」——同意。** 重名条目本来就被读盘 skip、面板根本看不见，让它跟着主条目走，避免了「面板上删不掉、文件里却一直在」的幽灵条目；保留原文也不违背「不删别人写的东西」（删的是用户在面板上明确删掉的术语）。代价只有 N3 那条同名违规条目的边角，可以接受。
+4. **快照缺失且设置已指向本插件时只 warn 不抓脏快照——同意，这是四条里我最认同的一个。** 把已经指向本插件的值当「原值」存下来，会让停用命令「成功恢复」到一个打不通的端口，比现在更糟；不抓 + 停用时用 warning 通知如实告知（`plugin/main.ts:523-528`），至少把真相交到用户手上，而且以后真出现可恢复的设置时（比如用户手工切回 dashscope）还能再抓。可选加强（非必须）：这种情况在状态栏 tooltip 里加一句「没有可恢复的原始设置」会比只写日志更容易被看到，但那要动 `state.ts` 的 tooltip 文案，建议留到验收后再说。
+
+## 安全 / 边界回归
+
+- **没有新增密钥泄漏路径**：新增代码只把 `reason`、`describeError()` 结果与状态文案写日志/通知，全部经过既有 `redactSummary`；N1 的脏快照里会带上本地 token，但快照本来就只存在插件私有设置里（`context.settings`），与 `localToken` 同一处，不落盘到术语库、不进日志、不进通知。`tests/main.test.ts:429-432` 断言日志里既没有百炼密钥也没有本地 token。
+- **权限未扩大**：`plugin/manifest.json` 与 `plugin/panel.html` 相对 `deec05b` **零改动**（`git diff --stat` 为空）。
+- **监听边界未放宽**：`HOST` 仍固定 `127.0.0.1`（`plugin/main.ts:211`、`plugin/server.ts:348`）；测试里的 `listen` 全部绑 `127.0.0.1` 的临时端口（`port 0`）或注入端口，不占 23901。
+- **测试不会打到真实 DashScope**：`tests/main.test.ts` 用 `deps.env` 覆写 `ALMA_VOICE_GLOSSARY_UPSTREAM` 为回环桩裸 origin，并在 `setup` 里对 `resolveUpstreamEndpoint(deps.env).label === "stub"` 做兜底断言（不满足直接抛错，后续 `enable()` 根本不会跑）；`tests/server-pipeline.test.ts` 直接给 `createTranscriptionServer` 注入桩 URL（不经 env）；`tests/upstream.test.ts` 只测 URL 字符串处理、无网络；`tests/settings-bridge.test.ts` 用注入的 `fetchImpl`。我 grep 过 `tests/` 里的所有 `fetch(` 与 `listen(`，目标全是 `h.localBaseUrl` / `env.base`（回环临时端口）。
+- **测试不碰真实数据目录**：`tests/main.test.ts` 与 `tests/server-pipeline.test.ts` 的术语库/日志/导出全部在 `fs.mkdtempSync(os.tmpdir())` 里；`plugin/main.ts` 的所有路径都走 `deps.* ?? 常量` 且调用点都显式传参。实测 `~/.config/alma/voice-glossary/logs/voice-glossary.log` 的 mtime 在我两轮跑测试后保持不变（`2026-12-27 11:31:48`）。
+- **`scripts/install.mjs`**：只做静态核对（本轮不装/卸插件）。新增的清理只删「目标目录里不在源列表中的**普通文件**」，不递归、不删子目录，且打印清单；唯一可议之处是用户若手工往 `~/.config/alma/plugins/voice-glossary/` 放了额外文件会被删——考虑到该目录本就是仓库 `plugin/` 的镜像，可接受。
+
+## 复审后的最终结论
+
+**需再改**（只剩 1 项，改动很小）。
+
+- B1、B2、M1、M2、M3、M4、M5 **全部核实已修复**，且都有能抓住原缺陷的回归测试（不是空转：我逐条比对了旧代码路径，它们都会让新用例变红；另外用自己的独立脚本重跑了 B1/B2/M2 三条主路径）。
+- round 1 的 13 条 Minor：10 条已修复、3 条我接受为「保留行为 + 记档」，剩余 2 个 Nit（N4 常量、N5 文档）。
+- `node --test tests/` **115 项全绿**，连跑两次稳定；编排层从 0 项变成 20 项。
+- **唯一需要再改的是 N1**（`plugin/main.ts:461-467`：首次启用分支无条件覆盖快照），修法约 6 行 + 1 条回归测试，见上文。
+
+修完 N1（并建议顺手带上 N2 的文案）后，我认为**不需要再做一轮完整复审**：改动局限在 `runEnable` 的快照分支，用上面那条新用例就能自证；可以直接进入 `vibe-verify` 跑 AC1–AC11。届时 AC5/AC6 才具备「实现无缺陷、可以真机验收」的前提（round 1 时它们是被 B2 阻断的，现在只剩 N1 这条需要先制造失败才能触发的路径）。
+
+### AC 判定变化（相对 round 1）
+
+| AC | round 1 | round 2 |
+| --- | --- | --- |
+| AC5 停用恢复原设置 | 有缺陷（B2） | **实现具备，待运行时验收**（B2 已修；N1 是「先失败一次再启用」的残余路径，修掉后无已知缺陷） |
+| AC6 在 Alma 设置里停用插件后仍能转写 | 有缺陷（B2 上游） | **实现具备，待运行时验收**（`dispose` 仍先恢复设置再关端口，且不再清快照） |
+| AC1–AC4、AC7–AC11 | 见 round 1 表 | 判定不变；AC1 的「停用 → 再启用」段不再被 B1 阻断；AC9 的日志断言随 `tests/main.test.ts` 扩展到本地 token 与百炼密钥两条 |

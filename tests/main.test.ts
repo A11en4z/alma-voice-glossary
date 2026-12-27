@@ -702,6 +702,93 @@ test("编排：快照缺失且设置已指向本插件时，activate 不抓脏�
 });
 
 // ---------------------------------------------------------------------------
+// N1 / N2：复审第二轮的回归
+// ---------------------------------------------------------------------------
+
+test("编排：停用恢复失败后再启用，保留原快照，最终停用仍能恢复原设置（N1 回归）", async () => {
+  const h = await setup();
+  try {
+    assert.equal((await h.enable()).ok, true);
+    const token = String(h.store.get("localToken"));
+
+    // 停用时恢复 PUT 失败：全局设置仍指向本插件，featureEnabled 变 false，好快照必须留着
+    h.alma.failPutTimes = 1;
+    const failed = await h.disable();
+    assert.equal(failed.ok, true);
+    assert.equal(failed.settingsRestored, false);
+    assert.ok(String(failed.warning).includes("HTTP 500"));
+    assert.equal(h.alma.settings.whisper.provider, "openai-compatible");
+    assert.equal(h.alma.settings.speechProviders["openai-compatible"].baseUrl, h.localBaseUrl);
+    const goodSnapshot = h.store.get("settingsSnapshot") as any;
+    assert.equal(goodSnapshot.whisper.provider, "dashscope", "恢复失败时好快照要留着");
+    assert.equal(h.store.get("featureEnabled"), false);
+
+    // 用户这时点启用（featureEnabled=false 的首次启用分支）：不能把指向本插件的脏值存成「原值」
+    const again = await h.enable();
+    assert.equal(again.ok, true);
+    const snapshotAfter = h.store.get("settingsSnapshot") as any;
+    assert.equal(snapshotAfter.whisper.provider, "dashscope", "旧快照不能被脏值覆盖");
+    assert.equal(snapshotAfter.openaiCompatible, null);
+    assert.equal(JSON.stringify(snapshotAfter).includes(token), false, "快照里不能出现本地 token");
+    assert.ok(h.logs.some((line) => line.includes("保留旧快照")));
+
+    // 再次停用必须真的把设置恢复成 dashscope，而不是把脏快照「成功」写回去
+    const disabled = await h.disable();
+    assert.equal(disabled.settingsRestored, true);
+    assert.equal(h.alma.settings.whisper.provider, "dashscope");
+    assert.equal(h.alma.settings.speechProviders["openai-compatible"], null);
+    assert.equal(h.store.get("settingsSnapshot"), null);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：端口占用且原本启用、回滚又失败时，通知写「本地服务未在监听」（N2 回归）", async () => {
+  const localPort = await freePort();
+  const blocker = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    blocker.once("error", reject);
+    blocker.listen(localPort, "127.0.0.1", resolve);
+  });
+  const token = "c".repeat(64);
+  const h = await setup({
+    localPort,
+    store: {
+      featureEnabled: true,
+      localToken: token,
+      settingsSnapshot: {
+        whisper: { enabled: true, model: "small", language: "zh", provider: "dashscope" },
+        openaiCompatible: null,
+        capturedAt: "2026-12-27T00:00:00.000Z",
+      },
+    },
+  });
+  try {
+    // activate 时端口已被别的进程占用：状态栏报错，设置没指向本插件所以 featureEnabled 保持 true
+    assert.equal(h.statusItems[0].text, `错误：端口 ${localPort} 被占用`);
+    assert.equal(h.store.get("featureEnabled"), true);
+    assert.equal(h.upstream.calls.length, 0, "端口没绑上不调上游");
+
+    // 再点启用：绑端口仍失败，回滚的恢复 PUT 也失败
+    h.alma.failPutTimes = 99;
+    const result = await h.enable();
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "EADDRINUSE");
+    assert.equal(result.outcome, "kept-stopped");
+    assert.equal(h.upstream.calls.length, 0);
+
+    const notice = h.notifications.filter((item) => item.type === "error").pop();
+    assert.ok(notice && notice.message.includes("本地服务未在监听"));
+    assert.equal(notice!.message.includes("本地服务继续运行"), false, "服务根本没起来，不能说继续运行");
+    assert.ok(notice!.message.includes("停用命令恢复原设置"), "仍然告诉用户怎么恢复");
+    assert.equal(h.alma.settings.whisper.provider, "dashscope", "设置既没被写坏，也没被恢复成别的值");
+  } finally {
+    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    await h.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 面板消息与命令
 // ---------------------------------------------------------------------------
 
@@ -789,6 +876,34 @@ test("编排：面板写入不动外部编辑器写的违规词条（M2 回归�
       "违规条目没有被面板写盘删掉",
     );
     assert.equal(entries[1].weight, 10);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：删除合法词条时面板如实提示同名违规条目仍留在文件里（N3）", async () => {
+  const h = await setup();
+  try {
+    fs.writeFileSync(
+      h.glossaryFile,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          { term: "Alma", weight: 10, superHot: false, enabled: true },
+          { term: "Alma", weight: 3, superHot: false, enabled: true },
+        ],
+      }),
+      "utf-8",
+    );
+    const panel = h.panels[0];
+    await panel.emit({ type: "remove", term: "Alma" });
+
+    const remaining = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.deepEqual(remaining, [{ term: "Alma", weight: 10, superHot: false, enabled: true }], "违规条目原样留盘");
+    const feedback = panel.posted.filter((item: any) => item.type === "feedback").pop();
+    assert.equal(feedback.ok, true);
+    assert.ok(feedback.text.includes("已删除「Alma」"));
+    assert.ok(feedback.text.includes("另有 1 条同名条目因违规被读盘跳过"), "面板要说清楚没删干净");
   } finally {
     await h.teardown();
   }

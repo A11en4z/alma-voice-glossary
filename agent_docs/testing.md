@@ -10,7 +10,7 @@
 
 ## Commands
 
-- All tests: `node --test tests/`（当前 7 个测试文件 115 项；Node 24 类型擦除直接导入 `plugin/` 的模块，不依赖 Alma、不联网、不计费、不占用 23901、不碰 `~/.config/alma/voice-glossary`；`tests/index.js` 让目录参数在 Node 24 上也能跑）
+- All tests: `node --test tests/`（当前 7 个测试文件 119 项；Node 24 类型擦除直接导入 `plugin/` 的模块，不依赖 Alma、不联网、不计费、不占用 23901、不碰 `~/.config/alma/voice-glossary`；`tests/index.js` 让目录参数在 Node 24 上也能跑）
 - Single test: `node --test tests/glossary.test.ts`（换成其它文件同理）
 - Typecheck: 无单独脚本，TS 由 Alma 内置 Bun 编译校验（加载插件时 `bun build --target node --format esm`）
 - Lint/format: 无单独脚本，仓库没有 eslint / prettier 配置

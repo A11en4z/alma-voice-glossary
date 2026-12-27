@@ -74,7 +74,6 @@ export const STATUS_TEXT_NO_KEY = "未配置百炼密钥";
 export function portBusyText(port: number = PORT): string {
   return `端口 ${port} 被占用`;
 }
-export const STATUS_TEXT_PORT_BUSY = portBusyText();
 export const STATUS_TEXT_SETTINGS_UNREADABLE = "读不到 Alma 设置";
 export const STATUS_TEXT_UPSTREAM_TIMEOUT = "上游超时";
 export const STATUS_TEXT_BUSY = "本地服务繁忙";

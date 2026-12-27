@@ -37,6 +37,7 @@ import {
 import {
   addEntry,
   buildVocabulary,
+  countInvalidSameTerm,
   deleteEntry,
   exportGlossary,
   mergeImported,
@@ -76,12 +77,14 @@ type NotificationType = "info" | "success" | "warning" | "error";
 type PluginRuntime = { dispose: () => Promise<void> };
 
 /**
- * 失败收尾的三种结局，决定通知文案与本地服务/设置的最终状态：
+ * 失败收尾的四种结局，决定通知文案与本地服务/设置的最终状态：
  * - untouched：全局设置没动过（首次启用前几步失败），语音保持原通道。
  * - restored：已把全局设置恢复成启用前的原值，本地服务已关。
- * - kept-running：本地服务继续运行、全局设置仍指向本插件（原本就启用着，关端口会把语音打断）。
+ * - kept-running：本地服务仍在监听、全局设置仍指向本插件（原本就启用着，关端口会把语音打断）。
+ * - kept-stopped：全局设置恢复不了、本地服务也没在监听（端口占用导致启动失败又回滚不了），
+ *   通知要说「本地服务未在监听」，不能说「继续运行」。
  */
-type EnableOutcome = "untouched" | "restored" | "kept-running";
+type EnableOutcome = "untouched" | "restored" | "kept-running" | "kept-stopped";
 
 /** 只给单测用的注入点；生产代码调用 activate(context) 时全部取默认值。 */
 export type PluginDeps = {
@@ -380,11 +383,17 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
     if (outcome === "kept-running") {
       return `启用失败：${reason}。本地服务继续运行，全局设置仍指向本插件，语音转写可能失败；可执行停用命令恢复原设置，或在 Alma 语音设置里把识别通道切回 dashscope。`;
     }
+    if (outcome === "kept-stopped") {
+      return `启用失败：${reason}。本地服务未在监听，语音转写会失败；若全局设置仍指向本插件，可执行停用命令恢复原设置，或在 Alma 语音设置里把识别通道切回 dashscope。`;
+    }
     return `启用失败：${reason}。语音识别保持原通道；如需手动恢复，在 Alma 语音设置里把识别通道切回 dashscope。`;
   };
 
-  /** 回滚：优先恢复快照并关服务；原本就启用着且恢复不了时不关服务，免得语音停在打不通的端口上。 */
-  const rollbackEnable = async (wasEnabled: boolean): Promise<EnableOutcome> => {
+  /**
+   * 回滚：优先恢复快照并关服务；原本就启用着且恢复不了时不关服务，免得语音停在打不通的端口上。
+   * `serviceListening` 说明这条路径上本地服务在不在监听（端口占用时压根没起来），决定通知文案。
+   */
+  const rollbackEnable = async (wasEnabled: boolean, serviceListening: boolean = true): Promise<EnableOutcome> => {
     const restored = await restoreFromSnapshot();
     if (restored.ok) {
       await persistSnapshot(null);
@@ -395,7 +404,7 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
     }
     if (wasEnabled) {
       safeLog("warn", `启用失败且无法恢复原设置：${restored.error ?? "未知原因"}`);
-      return "kept-running";
+      return serviceListening ? "kept-running" : "kept-stopped";
     }
     await server.stop();
     await persistFeatureEnabled(false);
@@ -439,7 +448,8 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         if (!started.ok) {
           const reason = started.code === "EADDRINUSE" ? portBusyText(localPort) : `端口绑定失败（${started.code}）`;
           if (wasEnabled) {
-            const outcome = await rollbackEnable(true);
+            // 这条路径上本地服务压根没起来，回滚失败时不能通知「本地服务继续运行」。
+            const outcome = await rollbackEnable(true, false);
             return fail(reason, started.code, outcome);
           }
           return fail(reason, started.code, "untouched");
@@ -464,7 +474,17 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
           await server.stop();
           return fail(STATUS_TEXT_SETTINGS_UNREADABLE, "settings_unreadable", "untouched");
         }
-        await persistSnapshot(captureSnapshot(before.settings, now()));
+        // 当前全局设置仍指向本插件，说明上一次停用/激活的恢复没成功：
+        // 这时读到的值是插件自己写的脏值，不是启用前的原值，绝不能覆盖已有快照（那会把唯一的原值弄丢）。
+        if (isLocalPointer(before.settings, localBaseUrl)) {
+          if (snapshot) {
+            safeLog("warn", "启用：当前全局设置仍指向本插件且已有设置快照，保留旧快照（不把脏值写成原值）");
+          } else {
+            await ensureSnapshot(before.settings, "启用");
+          }
+        } else {
+          await persistSnapshot(captureSnapshot(before.settings, now()));
+        }
       } else {
         await ensureSnapshot(read.settings, "重新对齐启用");
       }
@@ -496,7 +516,7 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
       postPanelState();
       return { ok: true, featureEnabled: true, baseUrl: localBaseUrl, upstream: endpoint.label };
     } catch (error) {
-      const outcome = await rollbackEnable(wasEnabled);
+      const outcome = await rollbackEnable(wasEnabled, server.isListening());
       return fail(`启用异常：${describeError(error)}`, "exception", outcome);
     } finally {
       mutating = false;
@@ -802,7 +822,16 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         postPanelFeedback(false, importError(error));
         return;
       }
-      postPanelFeedback(matched, matched ? `已删除「${rawTerm}」` : `未找到术语「${rawTerm}」`);
+      if (!matched) {
+        postPanelFeedback(false, `未找到术语「${rawTerm}」`);
+        return;
+      }
+      // 同名的违规条目按「不删别人写的东西」原样留盘（读盘照样跳过），面板要如实说明，别让人以为删干净了。
+      const leftover = countInvalidSameTerm(glossaryFile, rawTerm);
+      postPanelFeedback(
+        true,
+        leftover > 0 ? `已删除「${rawTerm}」（另有 ${leftover} 条同名条目因违规被读盘跳过，原样留在文件里）` : `已删除「${rawTerm}」`,
+      );
       return;
     }
     postPanelFeedback(false, `未知操作：${type}`);

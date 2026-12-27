@@ -9,6 +9,7 @@ import {
   addEntry,
   backupCorruptGlossary,
   buildVocabulary,
+  countInvalidSameTerm,
   deleteEntry,
   exportGlossary,
   formatExport,
@@ -391,6 +392,48 @@ test("mutateGlossary：重名条目跟着主条目走，删除时大小写变体
       ["Alma"],
       "删掉 Magpie 时同名变体一起消失，不会变成删不掉",
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("countInvalidSameTerm：如实数出被读盘跳过、但术语同名的违规条目（N3）", async () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, "glossary.json");
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          { term: "Alma", weight: 10, superHot: false, enabled: true },
+          { term: "Alma", weight: 3, superHot: false, enabled: true },
+          { term: "alma", weight: "x", superHot: false, enabled: true },
+          { term: "Magpie", weight: 10, superHot: false, enabled: true },
+          "Alma",
+        ],
+      }),
+      "utf-8",
+    );
+    // 违规 Alma 有两条（权重越界 10 / 权重不是数字），第三条是合法 Alma，第四条是违规 Magpie，第五条不是对象
+    assert.equal(countInvalidSameTerm(file, "Alma"), 2, "大小写不敏感；合法条目与非对象的原始条目都不算");
+    assert.equal(countInvalidSameTerm(file, "ALMA"), 2);
+    assert.equal(countInvalidSameTerm(file, "Magpie"), 1);
+    assert.equal(countInvalidSameTerm(file, "祺元"), 0);
+
+    // 删掉合法 Alma 后，违规 Alma 仍留在文件里（M2 的「不删别人写的东西」），计数照旧
+    await mutateGlossary((current) => deleteEntry(current, "Alma"), file);
+    const raw = JSON.parse(fs.readFileSync(file, "utf-8"));
+    assert.deepEqual(
+      raw.entries.map((e: any) => (typeof e === "string" ? e : e.term)),
+      ["Alma", "alma", "Magpie", "Alma"],
+    );
+    assert.equal(countInvalidSameTerm(file, "Alma"), 2);
+
+    // 文件不存在与损坏都按 0 处理，不抛错
+    assert.equal(countInvalidSameTerm(path.join(dir, "nope.json"), "Alma"), 0);
+    fs.writeFileSync(file, "{ broken", "utf-8");
+    assert.equal(countInvalidSameTerm(file, "Alma"), 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
