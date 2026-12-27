@@ -4,9 +4,9 @@ Update this after major decisions, completed phases, or bugs that future agents 
 
 ## Current State
 
-- Current task: Alma 语音术语库插件。需求、技术设计、三条实测与实现都已完成；`plugin/`（9 个文件）、`scripts/install.mjs`、`tests/` 已落库，单测 `node --test tests/` 77 项全绿。
-- Current phase: Implementation complete，待独立审查与验收（AC 1～11）。
-- Next step: 独立审查与验收。本机冒烟已跑通「安装 → refresh → 启用 → T1 真实转写一次 5/5 命中 → 停用恢复」，结束状态是插件已安装（`~/.config/alma/plugins/voice-glossary/`，Alma 里 enabled）但 `featureEnabled=false`、`whisper.provider=dashscope`、`openai-compatible=null`、23901 不监听。AC1 的停用后基线复测、AC2/3/4/6/8/9/10/11 与桌面端面板人工核对仍待验收。
+- Current task: Alma 语音术语库插件。需求、技术设计、三条实测与实现都已完成；`plugin/`（9 个文件）、`scripts/install.mjs`、`tests/`（7 个测试文件）已落库，单测 `node --test tests/` 115 项全绿。
+- Current phase: 独立审查判「不通过」后的修复已完成（B1、B2、M1～M5 与合理 Minor 都修了并补了回归测试），待复审。
+- Next step: 复审通过后进入验收（AC 1～11）。本机结束状态是插件已安装（`~/.config/alma/plugins/voice-glossary/`，Alma 里 enabled）但 `featureEnabled=false`、`whisper.provider=dashscope`、`openai-compatible=null`、23901 不监听。AC1 的停用后基线复测、AC2/3/4/6/8/9/10/11 与桌面端面板人工核对仍待验收。
 - Blocked by: 无。桌面客户端 5 项与上游 2 项待实测。
 
 ## Decisions
@@ -17,8 +17,17 @@ Update this after major decisions, completed phases, or bugs that future agents 
 - 2026-12-26 状态栏只显示四种固定文本，原因进 tooltip 与日志，便于验收直接断言。
 - 2026-12-27 持久化用 `context.settings`（`featureEnabled`、设置快照、本地 token 都存插件私有设置），manifest 保留 `settings:write` 权限，未改用 `storage.local`。
 - 2026-12-27 启用前置的静音 1 秒 WAV 连通校验实测返回 HTTP 400 `ASR_RESPONSE_HAVE_NO_WORDS`，按设计「其他 4xx 视为连通通过」判为通过，只有 401/403 判密钥无效。
-- 2026-12-27 日志里的 `hotwords` / `superHotwords` 记本次请求按术语库生成并注入主链路的数量；降级成功后 `tier=fallback`、`degraded=true`，降级请求体本身不带 `vocabulary`。
+- 2026-12-27 日志里的 `hotwords` / `superHotwords` 记本次请求按术语库生成并注入主链路的数量；降级成功后 `tier=fallback`、`degraded=true`，降级请求体本身不带 `vocabulary`。2026-12-27 复审后收紧：成功日志（`tier=fallback`）里这两个字段记 0，避免读日志的人以为带热词还降级了；失败日志仍记主链路尝试的数量。
 - 2026-12-27 `server.ts` 的 `createTranscriptionServer` 接受可选的 `port` / `host`，只给单测用（默认仍是 `127.0.0.1:23901`），这样流水线测试不用占用 23901 也不依赖 Alma。
+- 2026-12-27 （复审修复 B1）并发信号量跟着服务实例的 start/stop 生命周期走：`stop()` 关闭它让排队请求立刻拿到 503，`start()` 发现已关闭就重建，否则「停用 → 再启用」之后每次转写都会永久 503。
+- 2026-12-27 （复审修复 B2）`dispose` 恢复设置后**不再**清空快照，只在停用命令成功恢复（或确认全局设置没指向本插件）后清空；`activate` 在 `featureEnabled=true` 且快照缺失时补抓一次快照，若此刻全局设置已指向本插件（抓不到原值）只记 warn、不存脏快照。
+- 2026-12-27 （复审修复 M1）`dispose` 用 `DISPOSE_BUDGET_MS` 收紧各步超时：`readAlmaSettings` / `writeAlmaSettings` 接受 `timeoutMs`，`server.stop({ budgetMs })` 的上界也按剩余预算截断，最坏耗时收在 4000 毫秒内。
+- 2026-12-27 （复审修复 M2）`mutateGlossary` 写盘改成「按原始槽位合并」：只对本次操作动到的词条套用结果，外部编辑器写的违规词条原样保留，重名条目跟着主条目一起留或删，本次操作没改动任何词条时不写盘。
+- 2026-12-27 （复审修复 M4）重新对齐启用（`featureEnabled` 已是 true）失败时不关本地服务（全局设置本来就指向本插件，关端口等于把语音打断），通知改成「本地服务继续运行，全局设置仍指向本插件」；首次启用失败仍写「语音识别保持原通道」；回滚成功写「已把 Alma 语音设置恢复为启用前的原值」。
+- 2026-12-27 （复审修复 M3/M5）`activate(context, deps)` 与 `createTranscriptionServer` 加了只给单测用的注入点（假 Alma 设置服务地址、env、本地端口、术语库/日志/导出路径、设置超时与 dispose 预算；并发、请求体上限、单次超时、总预算、降级最小预算），生产调用全部取默认值。`main.ts` 里所有 `mutateGlossary` 都显式传 `glossaryFile`，否则测试会写到真实数据目录。
+- 2026-12-27 `ALMA_VOICE_GLOSSARY_UPSTREAM` 只认 `http://127.0.0.1:<端口>` 或 `http://localhost:<端口>`，**不能带路径**；带路径会被忽略并 warn，此时插件会打真实百炼端点，写测试桩时 URL 只能给裸 origin。
+- 2026-12-27 外部词条缺 `enabled` 字段时按 `true`、缺 `superHot` 时按 `false` 处理（沿用 `normalizeEntry` 的宽松默认）。PRD 只规定「启用状态 布尔值」，审查的 Minor 建议二选一，这里保留行为并记在文档里，没改成「缺失即跳过」。
+- 2026-12-27 事件：本轮开始时 Alma 并非「未改动」状态——插件已装且启用，私有设置 `featureEnabled=true`、全局设置指向 23901、状态栏「术语库增强」，且有外部操作在并发执行 `voice-glossary.enable` / `disable`（日志里有 03:30:28Z 与 03:31:48Z 两条 `enableCheck`）。本轮没有发起真实计费转写。
 
 ## AI / Tooling Decisions
 
@@ -41,4 +50,6 @@ Update this after major decisions, completed phases, or bugs that future agents 
 - [x] 术语库与词条校验
 - [x] 本地转写服务、启用停用与面板
 - [x] 实现落地与冒烟：`plugin/` 9 个文件、`scripts/install.mjs`、`tests/` 6 个测试文件共 77 项；本机跑通安装 → refresh → 启用 → T1 真实转写一次（5/5 命中，`qwen-audio-3.1-asr-flash`，`tier=enhanced`，`audioMs=9075`）→ 停用恢复
+- [x] 独立审查（`docs/review-implementation-AlmaVoiceGlossary.md`）判「不通过」后的修复：B1 信号量生命周期、B2 快照跨 dispose 保留与 activate 补抓、M1 dispose 预算、M2 写盘保留外部违规词条、M3 `main.ts` 编排层单测、M4 重新对齐失败语义、M5 流水线测试缺口，以及 Minor（`extractText` 分段 trim、降级日志 hotwords 记 0、空 env 警告、`install.mjs` 清理旧文件、未用常量、损坏备份有界、原子写失败清理临时文件、导入 `[` 前缀回落、启用互斥锁）；`node --test tests/` 115 项全绿
+- [ ] 复审（审查方复核 B1/B2/M1～M5 的修复与回归测试）
 - [ ] 验收标准 1～11（实现已落地；本机已冒烟 AC1 的单次增强转写与 AC5、AC7 的 settings/healthz 部分，AC1 的停用后复测、AC2/3/4/6/8/9/10/11 与面板人工核对待独立审查与验收）

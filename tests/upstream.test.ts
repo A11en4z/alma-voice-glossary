@@ -43,6 +43,14 @@ test("resolveUpstreamEndpoint：未设置时用百炼北京端点，回环桩覆
     assert.equal(result.label, "dashscope");
     assert.ok(result.ignoredReason, "被忽略时带上说明");
   }
+
+  // 设了变量但值是空串或纯空白：按「不匹配回环规则」处理并带上说明，方便发现设错变量名
+  for (const empty of ["", "   "]) {
+    const result = resolveUpstreamEndpoint({ ALMA_VOICE_GLOSSARY_UPSTREAM: empty });
+    assert.equal(result.url, UPSTREAM_URL);
+    assert.equal(result.label, "dashscope");
+    assert.ok(result.ignoredReason, `空值 ${JSON.stringify(empty)} 也要给说明`);
+  }
 });
 
 test("resolveTranscriptionUrl：去尾斜杠、已以 /audio/transcriptions 结尾则原样、非法返回 null", () => {
@@ -213,6 +221,21 @@ test("extractText：优先 output.choices[0].message.content 数组拼接", () =
     },
   };
   assert.equal(extractText(payload), "你好世界");
+});
+
+test("extractText：content 数组每段先 trim，段间按中日韩规则决定是否插空格", () => {
+  assert.equal(
+    extractText({ output: { choices: [{ message: { content: [{ text: " Hello " }, { text: " world " }] } }] } }),
+    "Hello world",
+  );
+  assert.equal(
+    extractText({ output: { choices: [{ message: { content: [{ text: " 你好" }, { text: " 世界 " }] } }] } }),
+    "你好世界",
+  );
+  assert.equal(
+    extractText({ output: { choices: [{ message: { content: [{ text: "第一条" }, { text: "two" }, { text: "第三条" }] } }] } }),
+    "第一条two第三条",
+  );
 });
 
 test("extractText：其次 output.text 字符串（主链路真实响应）", () => {

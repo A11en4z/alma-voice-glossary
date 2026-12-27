@@ -7,3 +7,4 @@ import "./state.test.ts";
 import "./server.test.ts";
 import "./settings-bridge.test.ts";
 import "./server-pipeline.test.ts";
+import "./main.test.ts";

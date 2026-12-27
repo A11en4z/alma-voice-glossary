@@ -9,7 +9,6 @@ import {
   GLOSSARY_FILE,
   MAX_HOTWORDS,
   MAX_SUPER_HOTWORDS,
-  PROTECTED_FIELDS,
   SUPER_WEIGHT,
   TERM_MAX_ASCII_SEGMENTS,
   TERM_MAX_CHARS,
@@ -228,17 +227,20 @@ function timestampCompact(date: Date): string {
   return date.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 }
 
-const backedUpCorruption = new Set<string>();
+const backedUpCorruption: string[] = [];
+const BACKUP_MEMORY_MAX = 32;
 
 /** 损坏时把原文件复制成 glossary.corrupt-<时间戳>.json，同一份内容只备份一次。 */
 export function backupCorruptGlossary(file: string = GLOSSARY_FILE, now: Date = new Date()): string | null {
   try {
     const stat = fs.statSync(file);
     const signature = `${file}:${stat.mtimeMs}:${stat.size}`;
-    if (backedUpCorruption.has(signature)) return null;
+    if (backedUpCorruption.includes(signature)) return null;
     const target = path.join(path.dirname(file), `glossary.corrupt-${timestampCompact(now)}.json`);
     fs.copyFileSync(file, target);
-    backedUpCorruption.add(signature);
+    // 只记最近若干条签名，避免长期运行时这个列表无限增长。
+    backedUpCorruption.push(signature);
+    if (backedUpCorruption.length > BACKUP_MEMORY_MAX) backedUpCorruption.shift();
     return target;
   } catch {
     return null;
@@ -253,7 +255,7 @@ function ensureDataDirs(file: string): void {
 }
 
 /** 写临时文件 → fsync → 原子改名。调用方负责先读最新内容再合并。 */
-export function writeGlossaryAtomic(entries: GlossaryEntry[], file: string = GLOSSARY_FILE): void {
+export function writeGlossaryAtomic(entries: unknown[], file: string = GLOSSARY_FILE): void {
   ensureDataDirs(file);
   const payload = `${JSON.stringify({ version: 1, entries }, null, 2)}\n`;
   const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
@@ -261,33 +263,160 @@ export function writeGlossaryAtomic(entries: GlossaryEntry[], file: string = GLO
   try {
     fs.writeFileSync(fd, payload, "utf-8");
     fs.fsyncSync(fd);
-  } finally {
+  } catch (error) {
     fs.closeSync(fd);
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* 清不掉临时文件也不掩盖原始错误 */
+    }
+    throw error;
   }
-  fs.renameSync(tmp, file);
+  fs.closeSync(fd);
+  try {
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    // Windows 上编辑器/杀软占用目标文件时会抛 EPERM/EBUSY，清掉临时文件再抛给调用方。
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    throw error;
+  }
+  try {
+    // 目录 fsync 让改名落盘；Windows 不支持对目录 fsync，失败时忽略。
+    const dirFd = fs.openSync(path.dirname(file), "r");
+    try {
+      fs.fsyncSync(dirFd);
+    } finally {
+      fs.closeSync(dirFd);
+    }
+  } catch {
+    /* ignore */
+  }
 }
 
 export type Mutator = (current: GlossaryEntry[]) => GlossaryEntry[];
 
 let writeQueue: Promise<unknown> = Promise.resolve();
 
+export type RawGlossaryRead = { ok: true; entries: unknown[] } | { ok: false; corrupt: true; reason: string };
+
+/** 读磁盘上的原始 entries 数组，不做词条校验（写路径用它保留外部编辑器写的违规词条）。 */
+export function readRawEntries(file: string = GLOSSARY_FILE): RawGlossaryRead {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf-8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { ok: true, entries: [] };
+    return { ok: false, corrupt: true, reason: `读盘失败：${code ?? "unknown"}` };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, corrupt: true, reason: "JSON 解析失败" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, corrupt: true, reason: "术语库根节点不是对象" };
+  }
+  const root = parsed as Record<string, unknown>;
+  if (root.version !== 1) return { ok: false, corrupt: true, reason: "version 不为 1" };
+  if (!Array.isArray(root.entries)) return { ok: false, corrupt: true, reason: "entries 不是数组" };
+  return { ok: true, entries: root.entries };
+}
+
+export type RawSlot =
+  | { kind: "valid"; entry: GlossaryEntry; key: string }
+  | { kind: "invalid"; raw: unknown }
+  | { kind: "duplicate"; raw: unknown; key: string };
+
+/**
+ * 把磁盘原始数组按读盘口径（skip 模式）分成三类槽位，顺序与文件一致：
+ * 合法词条、解析不了/违规的原始条目、与前面合法词条重名的原始条目。
+ */
+export function classifyRawEntries(rawEntries: unknown[]): RawSlot[] {
+  const slots: RawSlot[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawEntries) {
+    const normalized = normalizeEntry(raw, "skip");
+    if (!normalized.ok) {
+      slots.push({ kind: "invalid", raw });
+      continue;
+    }
+    const key = termKey(normalized.value.entry.term);
+    if (seen.has(key)) {
+      slots.push({ kind: "duplicate", raw, key });
+      continue;
+    }
+    seen.add(key);
+    slots.push({ kind: "valid", entry: normalized.value.entry, key });
+  }
+  return slots;
+}
+
+/**
+ * 写盘合并：本次操作的结果按术语套回原始槽位，文件顺序不变；
+ * 违规条目原样保留（不删别人写的东西），重名条目跟着它对应的术语一起留或删，新增词条追加在末尾。
+ */
+export function mergeMutatedEntries(slots: RawSlot[], next: GlossaryEntry[]): unknown[] {
+  const byKey = new Map<string, number[]>();
+  next.forEach((entry, index) => {
+    const key = termKey(entry.term);
+    const list = byKey.get(key);
+    if (list) list.push(index);
+    else byKey.set(key, [index]);
+  });
+  const nextKeys = new Set(byKey.keys());
+  const consumed = new Set<number>();
+  const out: unknown[] = [];
+  for (const slot of slots) {
+    if (slot.kind === "invalid") {
+      out.push(slot.raw);
+      continue;
+    }
+    if (slot.kind === "duplicate") {
+      if (nextKeys.has(slot.key)) out.push(slot.raw);
+      continue;
+    }
+    const list = byKey.get(slot.key);
+    if (list && list.length > 0) {
+      const index = list.shift() as number;
+      consumed.add(index);
+      out.push(next[index]);
+    }
+    // 找不到就说明本次操作删掉了这个术语，磁盘上的这一条随之移除。
+  }
+  next.forEach((entry, index) => {
+    if (!consumed.has(index)) out.push(entry);
+  });
+  return out;
+}
+
+function corruptGlossaryError(): Error {
+  const error = new Error("glossary_corrupt") as Error & { code?: string };
+  error.code = "glossary_corrupt";
+  return error;
+}
+
 /**
  * 进程内所有写操作串行在一个 Promise 队列里。
- * 每次写入前重新读盘并以磁盘最新内容为基做合并，外部编辑的改动不会被抹掉。
+ * 每次写入前重新读盘并以磁盘最新内容为基做合并：本次操作只改它动到的词条，
+ * 其余条目（含外部编辑器写的违规条目）原样写回。本次操作没改动任何词条时不写盘。
  * 术语库损坏时拒绝写盘，抛出 code=glossary_corrupt 的错误。
  */
 export function mutateGlossary(mutator: Mutator, file: string = GLOSSARY_FILE): Promise<GlossaryEntry[]> {
   const run = async (): Promise<GlossaryEntry[]> => {
-    const latest = readGlossary(file);
-    if (!latest.ok) {
-      const error = new Error("glossary_corrupt") as Error & { code?: string };
-      error.code = "glossary_corrupt";
-      throw error;
-    }
-    const next = mutator(latest.entries);
-    const normalized = normalizeEntries(next, "skip");
-    writeGlossaryAtomic(normalized.entries, file);
-    return normalized.entries;
+    const raw = readRawEntries(file);
+    if (!raw.ok) throw corruptGlossaryError();
+    const slots = classifyRawEntries(raw.entries);
+    const current = slots.filter((slot): slot is Extract<RawSlot, { kind: "valid" }> => slot.kind === "valid").map((slot) => slot.entry);
+    const next = mutator(current);
+    if (JSON.stringify(next) === JSON.stringify(current)) return current;
+    writeGlossaryAtomic(mergeMutatedEntries(slots, next), file);
+    return next;
   };
   const chained = writeQueue.then(run, run);
   writeQueue = chained.then(
@@ -336,24 +465,36 @@ export function parseImportText(text: string, mode: NormalizeMode = "repair"): I
   if (trimmed === "") return { ok: false, error: "导入文件为空" };
 
   let rawEntries: unknown[] | null = null;
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+  if (trimmed.startsWith("{")) {
+    // 以 { 开头必须是 JSON：解析失败或结构不符时整次拒绝，不回落到按行解析。
     let parsed: unknown;
     try {
       parsed = JSON.parse(trimmed);
     } catch {
       return { ok: false, error: "导入文件不是合法 JSON" };
     }
-    if (Array.isArray(parsed)) {
-      rawEntries = parsed;
-    } else if (typeof parsed === "object" && parsed !== null) {
-      const root = parsed as Record<string, unknown>;
-      if (root.version !== undefined && root.version !== 1) {
-        return { ok: false, error: "导入文件 version 不为 1" };
-      }
-      if (!Array.isArray(root.entries)) return { ok: false, error: "导入文件缺少 entries 数组" };
-      rawEntries = root.entries;
-    } else {
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       return { ok: false, error: "导入文件结构不符" };
+    }
+    const root = parsed as Record<string, unknown>;
+    if (root.version !== undefined && root.version !== 1) {
+      return { ok: false, error: "导入文件 version 不为 1" };
+    }
+    if (!Array.isArray(root.entries)) return { ok: false, error: "导入文件缺少 entries 数组" };
+    rawEntries = root.entries;
+  } else if (trimmed.startsWith("[")) {
+    // 以 [ 开头先试 JSON 数组；解析不了就按每行一个词的纯文本处理（术语本身就可能是 [xxx] 开头）。
+    let parsed: unknown;
+    let parsedOk = false;
+    try {
+      parsed = JSON.parse(trimmed);
+      parsedOk = true;
+    } catch {
+      parsedOk = false;
+    }
+    if (parsedOk) {
+      if (!Array.isArray(parsed)) return { ok: false, error: "导入文件结构不符" };
+      rawEntries = parsed as unknown[];
     }
   }
 
@@ -412,5 +553,3 @@ export function exportGlossary(entries: GlossaryEntry[], now: Date = new Date(),
   fs.writeFileSync(target, formatExport(entries), "utf-8");
   return target;
 }
-
-export const GLOSSARY_KNOWN_FIELDS = PROTECTED_FIELDS;

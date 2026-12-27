@@ -21,7 +21,8 @@ const TEST_API_KEY = ["sk", "sentinel", "voice", "glossary", "unit", "test"].joi
 const BOUNDARY = "----VgPipelineBoundary";
 
 type StubCall = { model: string; body: any };
-type StubReply = { status: number; body: unknown };
+// null 表示「这次不响应，挂着」，用来造超时、并发排队与客户端断开。
+type StubReply = { status: number; body: unknown } | null;
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -35,10 +36,36 @@ function freePort(): Promise<number> {
   });
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs: number = 2000, label: string = "条件"): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (predicate()) return;
+    await sleep(10);
+  }
+  throw new Error(`等待${label}超时（${timeoutMs} 毫秒）`);
+}
+
 async function startStub(handler: (call: StubCall) => StubReply) {
   const calls: StubCall[] = [];
+  let aborted = 0;
+  const pending: Array<(reply: StubReply) => void> = [];
+  const respond = (res: http.ServerResponse, reply: StubReply) => {
+    if (reply === null || res.writableEnded || res.destroyed) return;
+    res.writeHead(reply.status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(reply.body));
+  };
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
+    // 服务端主动中止在途请求（超时或客户端断开）时，连接会在响应写完前关闭。
+    res.on("close", () => {
+      if (!res.writableEnded) aborted += 1;
+    });
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
       let parsed: any = null;
@@ -50,8 +77,11 @@ async function startStub(handler: (call: StubCall) => StubReply) {
       const call: StubCall = { model: String(parsed?.model ?? ""), body: parsed };
       calls.push(call);
       const reply = handler(call);
-      res.writeHead(reply.status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(reply.body));
+      if (reply === null) {
+        pending.push((later) => respond(res, later));
+        return;
+      }
+      respond(res, reply);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -60,6 +90,15 @@ async function startStub(handler: (call: StubCall) => StubReply) {
   return {
     url: `http://127.0.0.1:${port}/upstream`,
     calls,
+    pending,
+    get aborted(): number {
+      return aborted;
+    },
+    /** 给所有挂起的请求回一个响应（并发排队用例里用）。 */
+    releaseAll: (reply: StubReply) => {
+      const waiting = pending.splice(0, pending.length);
+      for (const resolve of waiting) resolve(reply);
+    },
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections?.();
@@ -93,7 +132,7 @@ type Environment = Awaited<ReturnType<typeof setup>>;
 async function setup(
   handler: (call: StubCall) => StubReply,
   entries: GlossaryEntry[] | null,
-  options: { corruptGlossary?: boolean; apiKey?: string | null } = {},
+  options: { corruptGlossary?: boolean; apiKey?: string | null; serverOptions?: Record<string, unknown> } = {},
 ) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vg-pipeline-test-"));
   const glossaryFile = path.join(dir, "glossary.json");
@@ -114,6 +153,7 @@ async function setup(
     logFile,
     port,
     host: "127.0.0.1",
+    ...(options.serverOptions ?? {}),
   });
   const started = await server.start();
   assert.equal(started.ok, true, "本地服务应能绑定测试端口");
@@ -121,6 +161,7 @@ async function setup(
   const base = `http://127.0.0.1:${port}`;
   return {
     dir,
+    port,
     glossaryFile,
     logFile,
     stub,
@@ -488,6 +529,275 @@ test("流水线：术语库损坏仍返回 200 但不带 vocabulary，备份原�
     const backups = fs.readdirSync(env.dir).filter((name) => name.startsWith("glossary.corrupt-"));
     assert.equal(backups.length, 1, "损坏文件被备份一次");
     assert.equal(fs.readFileSync(env.glossaryFile, "utf-8"), "{ broken", "损坏文件不被改写");
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：/healthz 在术语库损坏时报 glossary:corrupt", async () => {
+  const env = await setup(() => primaryOk("x"), null, { corruptGlossary: true });
+  try {
+    const health = await env.get("/healthz");
+    assert.equal(health.status, 200);
+    assert.equal(health.json.ok, true);
+    assert.equal(health.json.glossary, "corrupt");
+  } finally {
+    await env.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 不降级的失败分类（429 / 403）
+// ---------------------------------------------------------------------------
+
+test("流水线：主链路 429 限流不降级，返回 502 与 429", async () => {
+  const env = await setup(() => ({ status: 429, body: { error: { message: "rate limited" } } }), FIVE_ENTRIES);
+  try {
+    const result = await env.transcribe();
+    assert.equal(result.status, 502);
+    assert.deepEqual(result.json, { error: "upstream_failed", code: "429" });
+    assert.equal(env.stub.calls.length, 1, "429 不降级，免得加重限流");
+    assert.equal(env.state.text, "错误：上游转写失败（429）");
+    const log = env.transcribeLog();
+    assert.equal(log.errorCode, "429");
+    assert.equal(log.degraded, false);
+    assert.equal(log.tier, "none");
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：主链路 403 不降级，返回 502 与 403", async () => {
+  const env = await setup(() => ({ status: 403, body: { error: { message: "forbidden" } } }), FIVE_ENTRIES);
+  try {
+    const result = await env.transcribe();
+    assert.equal(result.status, 502);
+    assert.deepEqual(result.json, { error: "upstream_failed", code: "403" });
+    assert.equal(env.stub.calls.length, 1, "403 不降级");
+    assert.equal(env.state.text, "错误：上游转写失败（403）");
+  } finally {
+    await env.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 超时与预算
+// ---------------------------------------------------------------------------
+
+test("流水线：主链路超时且剩余预算不足时不降级，返回 504 upstream_timeout", async () => {
+  const env = await setup(() => null, FIVE_ENTRIES, {
+    serverOptions: { upstreamTimeoutMs: 120, totalBudgetMs: 400, minFallbackBudgetMs: 5000 },
+  });
+  try {
+    const result = await env.transcribe();
+    assert.equal(result.status, 504);
+    assert.deepEqual(result.json, { error: "upstream_timeout" });
+    assert.equal(env.stub.calls.length, 1, "剩余预算不足 MIN_FALLBACK_BUDGET_MS 时不降级");
+    assert.equal(env.state.text, "错误：上游超时");
+    const log = env.transcribeLog();
+    assert.equal(log.errorCode, "upstream_timeout");
+    assert.equal(log.tier, "none");
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：主链路超时后剩余预算足够就降级，降级成功记 tier=fallback 且 hotwords 记 0", async () => {
+  const env = await setup(
+    (call) => (call.model === MODEL_PRIMARY ? null : fallbackOk("超时之后降级成功")),
+    FIVE_ENTRIES,
+    { serverOptions: { upstreamTimeoutMs: 150, totalBudgetMs: 3000, minFallbackBudgetMs: 100 } },
+  );
+  try {
+    const result = await env.transcribe();
+    assert.equal(result.status, 200);
+    assert.equal(result.json.text, "超时之后降级成功");
+    assert.equal(env.stub.calls.length, 2);
+    assert.equal(env.stub.calls[1].model, MODEL_FALLBACK);
+    assert.equal(env.state.text, "直连降级（无热词）");
+    const log = env.transcribeLog();
+    assert.equal(log.tier, "fallback");
+    assert.equal(log.degraded, true);
+    assert.equal(log.hotwords, 0, "降级请求体里没有热词，成功的这次请求没注入热词");
+    assert.equal(log.superHotwords, 0);
+    assert.equal(log.errorCode, null);
+  } finally {
+    await env.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 体积上限、并发与连接断开
+// ---------------------------------------------------------------------------
+
+/** 用原生 http 发请求：可以伪造 Content-Length、走 chunked，也可以中途掐断连接。 */
+function rawRequest(
+  port: number,
+  headers: Record<string, string | number>,
+  body?: Buffer,
+): { req: http.ClientRequest; done: Promise<{ status: number; text: string }> } {
+  let resolveDone: (value: { status: number; text: string }) => void = () => undefined;
+  const done = new Promise<{ status: number; text: string }>((resolve) => {
+    resolveDone = resolve;
+  });
+  const req = http.request(
+    { host: "127.0.0.1", port, path: "/audio/transcriptions", method: "POST", headers },
+    (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => resolveDone({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
+    },
+  );
+  req.on("error", () => undefined);
+  // Node 的 ClientRequest 默认要等第一次 write/end 才发请求头；这里显式刷出去，
+  // 才能造出「只发了 30MB 声明、请求体还没写完」的请求。
+  req.flushHeaders();
+  if (body) req.end(body);
+  return { req, done };
+}
+
+test("流水线：Content-Length 超过 25MB 直接 413，状态栏显示录音过长，不读请求体", async () => {
+  const env = await setup(() => primaryOk("不该被调用"), FIVE_ENTRIES);
+  try {
+    const { req, done } = rawRequest(env.port, {
+      Authorization: `Bearer ${TEST_TOKEN}`,
+      "Content-Type": `multipart/form-data; boundary=${BOUNDARY}`,
+      "Content-Length": String(30 * 1024 * 1024),
+    });
+    const response = await done;
+    assert.equal(response.status, 413);
+    assert.deepEqual(JSON.parse(response.text), { error: "payload_too_large" });
+    assert.equal(env.state.text, "错误：录音过长");
+    assert.equal(env.transcribeLog().errorCode, "payload_too_large");
+    assert.equal(env.stub.calls.length, 0);
+    req.destroy();
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：流式累计超过上限同样 413 并销毁连接", async () => {
+  const env = await setup(() => primaryOk("不该被调用"), FIVE_ENTRIES, { serverOptions: { maxBodyBytes: 2048 } });
+  try {
+    const audio = Buffer.from(buildSilentWav(200, 16000, 1));
+    const body = multipartBody(audio);
+    assert.ok(body.length > 2048);
+    const { req, done } = rawRequest(env.port, {
+      Authorization: `Bearer ${TEST_TOKEN}`,
+      "Content-Type": `multipart/form-data; boundary=${BOUNDARY}`,
+      "Transfer-Encoding": "chunked",
+    });
+    req.write(body.subarray(0, 1024));
+    req.write(body.subarray(1024, 3072));
+    req.write(body.subarray(3072));
+    req.end();
+    const response = await done;
+    assert.equal(response.status, 413);
+    assert.deepEqual(JSON.parse(response.text), { error: "payload_too_large" });
+    assert.equal(env.state.text, "错误：录音过长");
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：并发 1/队列 1 时第三个请求拿到 503 busy，前两个排队完成后仍 200", async () => {
+  const env = await setup(() => null, FIVE_ENTRIES, { serverOptions: { maxConcurrent: 1, maxQueue: 1 } });
+  try {
+    const first = env.transcribe();
+    await waitFor(() => env.stub.pending.length === 1, 2000, "上游收到第一个请求");
+    const second = env.transcribe();
+    await sleep(60);
+    const third = await env.transcribe();
+    assert.equal(third.status, 503);
+    assert.deepEqual(third.json, { error: "busy" });
+    assert.equal(env.state.text, "错误：本地服务繁忙");
+    assert.ok(env.logLines().some((line) => line.errorCode === "busy"));
+
+    env.stub.releaseAll(primaryOk("排队后的转写"));
+    // 第一个拿到响应后槽位才交给排队的第二个，第二个随后才打到上游。
+    await waitFor(() => env.stub.pending.length === 1, 3000, "第二个请求到上游");
+    env.stub.releaseAll(primaryOk("排队后的转写"));
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    assert.equal(firstResult.status, 200);
+    assert.equal(secondResult.status, 200);
+    assert.equal(env.stub.calls.length, 2, "被 503 拒掉的请求不打上游");
+  } finally {
+    env.stub.releaseAll({ status: 500, body: {} });
+    await env.teardown();
+  }
+});
+
+test("流水线：客户端断开时立刻中止在途上游请求", async () => {
+  const env = await setup(() => null, FIVE_ENTRIES);
+  try {
+    const audio = Buffer.from(buildSilentWav(200, 16000, 1));
+    const body = multipartBody(audio);
+    const { req } = rawRequest(env.port, {
+      Authorization: `Bearer ${TEST_TOKEN}`,
+      "Content-Type": `multipart/form-data; boundary=${BOUNDARY}`,
+      "Content-Length": body.length,
+    }, body);
+    await waitFor(() => env.stub.calls.length === 1, 2000, "上游收到请求");
+    await sleep(30);
+    req.destroy();
+    await waitFor(() => env.stub.aborted >= 1, 2000, "上游连接被中止");
+    assert.ok(
+      env.logLines().some((line) => line.errorCode === "client_closed"),
+      "日志记 client_closed，不算转写失败",
+    );
+  } finally {
+    await env.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 生命周期：start → stop → start（B1 回归）
+// ---------------------------------------------------------------------------
+
+test("流水线：stop 之后重新 start，转写不再 503（B1 回归）", async () => {
+  const env = await setup(() => primaryOk("重新启用后的转写"), FIVE_ENTRIES);
+  try {
+    const before = await env.transcribe();
+    assert.equal(before.status, 200);
+    assert.equal(env.state.kind, "enhanced");
+
+    await env.server.stop();
+    assert.equal(env.server.isListening(), false);
+    const stopped = await fetch(`${env.base}/healthz`).then(
+      () => false,
+      () => true,
+    );
+    assert.equal(stopped, true, "stop 之后端口不再接受连接");
+
+    const restarted = await env.server.start();
+    assert.equal(restarted.ok, true);
+    assert.equal(env.server.isListening(), true);
+
+    const after = await env.transcribe();
+    assert.equal(after.status, 200, "重新 start 之后不能永久 503");
+    assert.deepEqual(after.json, { text: "重新启用后的转写", language: "zh" });
+    assert.equal(env.state.kind, "enhanced", "状态栏回到术语库增强");
+    assert.ok(env.logLines().every((line) => line.errorCode !== "closing"), "没有 closing 错误");
+    assert.equal(env.server.inflight(), 0, "重新 start 之后在途计数可继续用");
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：stop({budgetMs}) 在预算内返回，即使有在途请求挂着", async () => {
+  const env = await setup(() => null, FIVE_ENTRIES, {
+    serverOptions: { upstreamTimeoutMs: 20000, totalBudgetMs: 20000 },
+  });
+  try {
+    const inflight = env.transcribe().catch(() => ({ status: 0, text: "", json: null }) as any);
+    await waitFor(() => env.stub.pending.length === 1, 2000, "上游收到请求");
+
+    const started = Date.now();
+    await env.server.stop({ budgetMs: 300 });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 1500, `stop 应在预算内返回，实际 ${elapsed} 毫秒`);
+    assert.equal(env.server.isListening(), false);
+    await inflight;
   } finally {
     await env.teardown();
   }

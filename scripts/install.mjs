@@ -33,12 +33,25 @@ if (files.length === 0) {
 }
 
 fs.mkdirSync(targetDir, { recursive: true });
+
+// 先删掉目标目录里仓库已经没有的文件（改名或删掉的源码留在那儿，Alma 编译时仍会算进去）。
+const stale = fs
+  .readdirSync(targetDir, { withFileTypes: true })
+  .filter((entry) => entry.isFile() && !files.includes(entry.name))
+  .map((entry) => entry.name)
+  .sort();
+for (const name of stale) fs.rmSync(path.join(targetDir, name), { force: true });
+
 for (const name of files) {
   fs.copyFileSync(path.join(sourceDir, name), path.join(targetDir, name));
 }
 
 console.log(`已安装 ${files.length} 个文件到 ${targetDir}`);
 for (const name of files) console.log(`  - ${name}`);
+if (stale.length > 0) {
+  console.log(`清理了 ${stale.length} 个仓库里已不存在的旧文件：`);
+  for (const name of stale) console.log(`  - ${name}`);
+}
 console.log("");
 console.log("下一步让 Alma 重新编译并激活插件：");
 console.log(`  curl -fsS -X POST http://127.0.0.1:${almaPort}/api/plugins/refresh`);

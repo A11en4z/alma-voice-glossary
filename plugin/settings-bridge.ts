@@ -46,8 +46,16 @@ export function openAiCompatibleOf(settings: AlmaSettings | null | undefined): u
 // 本地 token 相关的指向判定
 // ---------------------------------------------------------------------------
 
+/** 本插件本地服务的等价写法（127.0.0.1 与 localhost 两种主机名）。 */
+function localHostVariants(localBaseUrl: string): string[] {
+  const normalized = localBaseUrl.trim().replace(/\/+$/, "").toLowerCase();
+  const match = /^http:\/\/(127\.0\.0\.1|localhost):(\d+)$/.exec(normalized);
+  if (match) return [`http://127.0.0.1:${match[2]}`, `http://localhost:${match[2]}`];
+  return [normalized];
+}
+
 /** baseUrl 是否指向本插件的本地服务（去尾斜杠、去 /audio/transcriptions 后比对）。 */
-export function pointsAtLocal(baseUrl: unknown): boolean {
+export function pointsAtLocal(baseUrl: unknown, localBaseUrl: string = LOCAL_BASE_URL): boolean {
   if (typeof baseUrl !== "string") return false;
   const normalized = baseUrl
     .trim()
@@ -55,15 +63,15 @@ export function pointsAtLocal(baseUrl: unknown): boolean {
     .replace(/\/audio\/transcriptions$/i, "")
     .toLowerCase();
   if (normalized === "") return false;
-  return normalized === LOCAL_BASE_URL.toLowerCase() || normalized === `http://localhost:${PORT}`;
+  return localHostVariants(localBaseUrl).includes(normalized);
 }
 
 /** 全局设置是否指向本插件：whisper.provider 是 openai-compatible 且 baseUrl 指向本端口。 */
-export function isLocalPointer(settings: AlmaSettings | null | undefined): boolean {
+export function isLocalPointer(settings: AlmaSettings | null | undefined, localBaseUrl: string = LOCAL_BASE_URL): boolean {
   const whisper = whisperOf(settings);
   if (!whisper || whisper.provider !== AI_PROVIDER) return false;
   const oc = openAiCompatibleOf(settings);
-  return isPlainObject(oc) && pointsAtLocal(oc.baseUrl);
+  return isPlainObject(oc) && pointsAtLocal(oc.baseUrl, localBaseUrl);
 }
 
 // ---------------------------------------------------------------------------
@@ -73,12 +81,13 @@ export function isLocalPointer(settings: AlmaSettings | null | undefined): boole
 export async function readAlmaSettings(
   fetchImpl: typeof fetch = fetch,
   baseUrl: string = ALMA_BASE_URL,
+  timeoutMs: number = SETTINGS_TIMEOUT_MS,
 ): Promise<SettingsRead> {
   try {
     const response = await fetchImpl(`${baseUrl}/api/settings`, {
       method: "GET",
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(SETTINGS_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) return { ok: false, status: response.status, error: `HTTP ${response.status}` };
     const json: unknown = await response.json();
@@ -93,13 +102,14 @@ export async function writeAlmaSettings(
   patch: Record<string, unknown>,
   fetchImpl: typeof fetch = fetch,
   baseUrl: string = ALMA_BASE_URL,
+  timeoutMs: number = SETTINGS_TIMEOUT_MS,
 ): Promise<SettingsWrite> {
   try {
     const response = await fetchImpl(`${baseUrl}/api/settings`, {
       method: "PUT",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify(patch),
-      signal: AbortSignal.timeout(SETTINGS_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) return { ok: false, status: response.status, error: `HTTP ${response.status}` };
     return { ok: true, status: response.status };
@@ -137,16 +147,20 @@ export function buildRestorePatch(snapshot: SettingsSnapshot | null | undefined)
 }
 
 /** 启用补丁：只写 provider 与 openai-compatible 的 baseUrl / apiKey，深合并保留其他键。 */
-export function buildEnablePatch(localToken: string): Record<string, unknown> {
+export function buildEnablePatch(localToken: string, localBaseUrl: string = LOCAL_BASE_URL): Record<string, unknown> {
   return {
     whisper: { provider: AI_PROVIDER },
     speechProviders: {
-      [OPENAI_COMPATIBLE_KEY]: { baseUrl: LOCAL_BASE_URL, apiKey: localToken },
+      [OPENAI_COMPATIBLE_KEY]: { baseUrl: localBaseUrl, apiKey: localToken },
     },
   };
 }
 
-export function verifyEnableSettings(settings: AlmaSettings, localToken: string): { ok: boolean; problems: string[] } {
+export function verifyEnableSettings(
+  settings: AlmaSettings,
+  localToken: string,
+  localBaseUrl: string = LOCAL_BASE_URL,
+): { ok: boolean; problems: string[] } {
   const problems: string[] = [];
   const whisper = whisperOf(settings);
   if (!whisper || whisper.provider !== AI_PROVIDER) problems.push("whisper.provider");
@@ -154,7 +168,7 @@ export function verifyEnableSettings(settings: AlmaSettings, localToken: string)
   if (!isPlainObject(oc)) {
     problems.push("speechProviders.openai-compatible");
   } else {
-    if (!pointsAtLocal(oc.baseUrl)) problems.push("speechProviders.openai-compatible.baseUrl");
+    if (!pointsAtLocal(oc.baseUrl, localBaseUrl)) problems.push("speechProviders.openai-compatible.baseUrl");
     if (oc.apiKey !== localToken) problems.push("speechProviders.openai-compatible.apiKey");
   }
   return { ok: problems.length === 0, problems };

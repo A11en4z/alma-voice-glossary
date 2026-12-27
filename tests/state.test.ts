@@ -84,6 +84,22 @@ test("StatusState：错误优先级最高，转写成功只清除转写错误，
   assert.equal(state.text, "术语库增强", "重新启用成功会清除启用失败错误");
 });
 
+test("StatusState：未启用时转写成功仍显示未启用，启用失败的错误不被转写成功清掉", () => {
+  const state = new StatusState();
+  state.onTranscribeSuccess("enhanced");
+  assert.equal(state.featureEnabled, false);
+  assert.equal(state.kind, "off", "未启用优先于增强态");
+  assert.equal(state.text, "未启用");
+
+  state.onEnabled();
+  state.onEnableFailure("上游不可达");
+  assert.equal(state.text, "错误：上游不可达");
+  state.onTranscribeSuccess("enhanced");
+  assert.equal(state.text, "错误：上游不可达", "转写成功只清转写类错误");
+  state.onDisabled();
+  assert.equal(state.text, "未启用");
+});
+
 test("StatusState：tooltip 带状态、原因、上游与日志路径", () => {
   const state = new StatusState();
   state.logPath = "C:\\tmp\\voice-glossary.log";

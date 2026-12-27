@@ -28,6 +28,7 @@ import {
   STATUS_TEXT_UNSUPPORTED_AUDIO,
   STATUS_TEXT_UPSTREAM_TIMEOUT,
   TOTAL_BUDGET_MS,
+  UPSTREAM_TIMEOUT_CAP_MS,
   UPSTREAM_TIMEOUT_MS,
 } from "./constants.ts";
 import { backupCorruptGlossary, buildVocabulary, readGlossary } from "./glossary.ts";
@@ -177,6 +178,10 @@ export class Semaphore {
     });
   }
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   close(): void {
     this.closed = true;
     const pending = this.waiters;
@@ -222,13 +227,25 @@ export type ServerDeps = {
   /** 只给单测用：默认固定 PORT，生产代码不传它。 */
   port?: number;
   host?: string;
+  /** 只给单测用：默认取 constants 里的值，生产代码不传它。 */
+  maxConcurrent?: number;
+  maxQueue?: number;
+  maxBodyBytes?: number;
+  upstreamTimeoutMs?: number;
+  totalBudgetMs?: number;
+  minFallbackBudgetMs?: number;
 };
 
 export type StartResult = { ok: true } | { ok: false; code: string; message: string };
 
+export type StopOptions = {
+  /** 整个关闭过程的时间上界（毫秒），不传时用 DISPOSE_INFLIGHT_MS + 400。 */
+  budgetMs?: number;
+};
+
 export type TranscriptionServer = {
   start: () => Promise<StartResult>;
-  stop: () => Promise<void>;
+  stop: (options?: StopOptions) => Promise<void>;
   isListening: () => boolean;
   inflight: () => number;
 };
@@ -328,7 +345,16 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
   const fetchImpl = deps.fetchImpl ?? fetch;
   const listenPort = deps.port ?? PORT;
   const listenHost = deps.host ?? HOST;
-  const semaphore = new Semaphore(MAX_CONCURRENT, MAX_QUEUE);
+  const maxConcurrent = deps.maxConcurrent ?? MAX_CONCURRENT;
+  const maxQueue = deps.maxQueue ?? MAX_QUEUE;
+  const bodyLimit = deps.maxBodyBytes ?? MAX_BODY_BYTES;
+  const upstreamTimeout = Math.min(deps.upstreamTimeoutMs ?? UPSTREAM_TIMEOUT_MS, UPSTREAM_TIMEOUT_CAP_MS);
+  const totalBudget = deps.totalBudgetMs ?? TOTAL_BUDGET_MS;
+  const minFallbackBudget = deps.minFallbackBudgetMs ?? MIN_FALLBACK_BUDGET_MS;
+
+  // 信号量跟着服务实例的生命周期走：stop() 关闭它（排队中的请求立刻拿到 503），
+  // start() 再重新建一个，否则「停用 → 再启用」之后每次转写都会永久 503。
+  let semaphore = new Semaphore(maxConcurrent, maxQueue);
 
   let server: http.Server | null = null;
   let listening = false;
@@ -415,7 +441,7 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
 
     // 3. 体积上限（Content-Length）
     const declaredLength = Number(req.headers["content-length"] ?? Number.NaN);
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    if (Number.isFinite(declaredLength) && declaredLength > bodyLimit) {
       state.onTranscribeError(STATUS_TEXT_AUDIO_TOO_LONG);
       notifyState();
       writeLog({
@@ -447,7 +473,7 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
     }
 
     // 5. 读请求体（流式累计超过上限同样 413）
-    const bodyResult = await readBody(req, MAX_BODY_BYTES);
+    const bodyResult = await readBody(req, bodyLimit);
     if (!bodyResult.ok) {
       if (bodyResult.reason === "too_large") {
         state.onTranscribeError(STATUS_TEXT_AUDIO_TOO_LONG);
@@ -604,7 +630,7 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
         return;
       }
 
-      const deadline = startMs + TOTAL_BUDGET_MS;
+      const deadline = startMs + totalBudget;
       const audioBase64 = filePart.data.toString("base64");
       let upstreamMs = 0;
 
@@ -612,7 +638,7 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
         if (clientAbort.signal.aborted) {
           return { ok: false, kind: "client", status: null, summary: "连接已断开", elapsedMs: 0 };
         }
-        const budget = Math.min(UPSTREAM_TIMEOUT_MS, Math.max(1, deadline - Date.now()));
+        const budget = Math.min(upstreamTimeout, Math.max(1, deadline - Date.now()));
         const timeoutController = new AbortController();
         const timer = setTimeout(() => {
           try {
@@ -666,8 +692,13 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
       ) => {
         state.onTranscribeSuccess(tier);
         notifyState();
+        // hotwords / superHotwords 记的是「这次成功响应对应的请求里实际带了多少热词」：
+        // 降级请求体里没有任何热词字段，所以 tier=fallback 时这两个字段记 0，避免读日志的人以为带热词还降级了。
+        const injected = tier === "enhanced";
         writeLog({
           ...baseLog(),
+          hotwords: injected ? hotwords : 0,
+          superHotwords: injected ? superHotwords : 0,
           model: tier === "enhanced" ? MODEL_PRIMARY : MODEL_FALLBACK,
           tier,
           localMs: Date.now() - startMs,
@@ -746,7 +777,7 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
       let fallbackRan = false;
       let fallbackAttempt: Attempt | null = null;
 
-      if (fallbackAllowed && remaining >= MIN_FALLBACK_BUDGET_MS) {
+      if (fallbackAllowed && remaining >= minFallbackBudget) {
         fallbackRan = true;
         const fallbackBody = buildFallbackBody({ audioBase64, mime, language });
         const result = await attempt(fallbackBody);
@@ -783,7 +814,7 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
       }
 
       // 14. 全部失败：预算耗尽 504，其余 502
-      const outOfBudget = Date.now() >= deadline || (primary.ok === false && primary.kind === "timeout" && remaining < MIN_FALLBACK_BUDGET_MS);
+      const outOfBudget = Date.now() >= deadline || (primary.ok === false && primary.kind === "timeout" && remaining < minFallbackBudget);
       const fallbackTimedOut = fallbackAttempt !== null && fallbackAttempt.ok === false && fallbackAttempt.kind === "timeout";
       if (outOfBudget || fallbackTimedOut || failureKind === "timeout") {
         respondFailure(504, { error: "upstream_timeout" }, "upstream_timeout", failureSummary, STATUS_TEXT_UPSTREAM_TIMEOUT, fallbackRan);
@@ -825,6 +856,8 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
   const start = (): Promise<StartResult> => {
     if (server && listening) return Promise.resolve({ ok: true } as StartResult);
     return new Promise<StartResult>((resolve) => {
+      // 上一次 stop() 关闭了信号量，重新起服务前换一个新的，否则这一轮转写会全部 503。
+      if (semaphore.isClosed) semaphore = new Semaphore(maxConcurrent, maxQueue);
       const srv = http.createServer((req, res) => {
         handle(req, res).catch((error) => {
           try {
@@ -869,7 +902,13 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
     });
   };
 
-  const stop = async (): Promise<void> => {
+  const stop = async (options: StopOptions = {}): Promise<void> => {
+    const startedAt = Date.now();
+    // 整个关闭过程的时间上界：默认「在途等待上限 + 400 毫秒余量」，调用方（dispose）可以按剩余预算收紧。
+    const totalBudget =
+      options.budgetMs !== undefined ? Math.max(200, options.budgetMs) : DISPOSE_INFLIGHT_MS + 400;
+    const remaining = () => Math.max(0, totalBudget - (Date.now() - startedAt));
+
     const srv = server;
     server = null;
     listening = false;
@@ -891,8 +930,9 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
       /* ignore */
     }
 
-    // 等在途请求最多 2000 毫秒写完响应，再强制断开剩余连接。
-    await waitForDrain(DISPOSE_INFLIGHT_MS);
+    // 等在途请求写完响应（默认最多 2000 毫秒，且不超过剩余预算），再强制断开剩余连接。
+    const drainBudget = Math.min(DISPOSE_INFLIGHT_MS, Math.max(0, totalBudget - 400));
+    await waitForDrain(drainBudget);
     if (activeResponses > 0) {
       try {
         (srv as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
@@ -903,7 +943,7 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     const hardStop = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, DISPOSE_INFLIGHT_MS + 400);
+      timer = setTimeout(resolve, Math.max(50, remaining()));
     });
     await Promise.race([closed, hardStop]);
     if (timer) clearTimeout(timer);

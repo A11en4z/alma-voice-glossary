@@ -15,6 +15,8 @@ export const MAX_BODY_BYTES = 25 * 1024 * 1024;
 export const MAX_CONCURRENT = 2;
 export const MAX_QUEUE = 4;
 
+// 超时取默认档（客户端转写超时 T ≥ 20 秒）：单次上游超时 9000 毫秒，总预算 15000 毫秒。
+// 设计里的按 T 分档表等桌面端量到 T 之后再收紧，单次超时任何情况下不超过 UPSTREAM_TIMEOUT_CAP_MS。
 export const UPSTREAM_TIMEOUT_MS = 9000;
 export const UPSTREAM_TIMEOUT_CAP_MS = 15000;
 export const TOTAL_BUDGET_MS = 15000;
@@ -41,11 +43,11 @@ export const DEFAULT_WEIGHT = 4;
 export const LOG_MAX_BYTES = 5 * 1024 * 1024;
 export const PANEL_MAX_ENTRIES = 500;
 
-export const DATA_DIR = path.join(os.homedir(), ".config", "alma", "voice-glossary");
-export const GLOSSARY_DIR = DATA_DIR;
-export const GLOSSARY_FILE = path.join(DATA_DIR, "glossary.json");
-export const EXPORTS_DIR = path.join(DATA_DIR, "exports");
-export const LOGS_DIR = path.join(DATA_DIR, "logs");
+export const GLOSSARY_DIR = path.join(os.homedir(), ".config", "alma", "voice-glossary");
+export const DATA_DIR = GLOSSARY_DIR;
+export const GLOSSARY_FILE = path.join(GLOSSARY_DIR, "glossary.json");
+export const EXPORTS_DIR = path.join(GLOSSARY_DIR, "exports");
+export const LOGS_DIR = path.join(GLOSSARY_DIR, "logs");
 export const LOG_FILE = path.join(LOGS_DIR, "voice-glossary.log");
 
 export const UPSTREAM_URL =
@@ -68,7 +70,11 @@ export const STATUS_TEXT = {
 
 export const STATUS_TEXT_GLOSSARY_CORRUPT = "术语库文件损坏";
 export const STATUS_TEXT_NO_KEY = "未配置百炼密钥";
-export const STATUS_TEXT_PORT_BUSY = "端口 23901 被占用";
+/** 端口冲突文案。生产固定 PORT=23901，单测注入别的端口时用它生成同一格式的文案。 */
+export function portBusyText(port: number = PORT): string {
+  return `端口 ${port} 被占用`;
+}
+export const STATUS_TEXT_PORT_BUSY = portBusyText();
 export const STATUS_TEXT_SETTINGS_UNREADABLE = "读不到 Alma 设置";
 export const STATUS_TEXT_UPSTREAM_TIMEOUT = "上游超时";
 export const STATUS_TEXT_BUSY = "本地服务繁忙";
@@ -78,5 +84,3 @@ export const STATUS_TEXT_UNSUPPORTED_AUDIO = "不支持的音频格式";
 export const SETTING_FEATURE_ENABLED = "featureEnabled";
 export const SETTING_SNAPSHOT = "settingsSnapshot";
 export const SETTING_LOCAL_TOKEN = "localToken";
-
-export const PROTECTED_FIELDS = ["term", "weight", "superHot", "enabled"];

@@ -28,20 +28,24 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 // 端点与地址
 // ---------------------------------------------------------------------------
 
-/** 默认百炼北京端点；`ALMA_VOICE_GLOSSARY_UPSTREAM` 只认回环桩地址，不匹配时忽略。 */
+/** 默认百炼北京端点；`ALMA_VOICE_GLOSSARY_UPSTREAM` 只认回环桩地址，不匹配时忽略并带上说明。 */
 export function resolveUpstreamEndpoint(env: Record<string, string | undefined> = process.env): UpstreamEndpoint {
   const raw = env?.[UPSTREAM_TEST_ENV];
-  if (raw === undefined || raw === null || raw === "") {
+  if (raw === undefined || raw === null) {
     return { url: UPSTREAM_URL, label: "dashscope", ignoredReason: null };
   }
   const value = String(raw).trim();
   if (UPSTREAM_TEST_PATTERN.test(value)) {
     return { url: value, label: "stub", ignoredReason: null };
   }
+  // 设了环境变量但不匹配回环规则（含空串、带路径、非回环主机）一律忽略并 warn，免得设错变量名时无声无息。
   return {
     url: UPSTREAM_URL,
     label: "dashscope",
-    ignoredReason: `${UPSTREAM_TEST_ENV} 不是回环地址，已忽略`,
+    ignoredReason:
+      value === ""
+        ? `${UPSTREAM_TEST_ENV} 为空，已忽略`
+        : `${UPSTREAM_TEST_ENV} 不是回环地址，已忽略`,
   };
 }
 
@@ -259,12 +263,13 @@ export function extractText(payload: unknown): string {
     const message = asRecord(asRecord(choices[0])?.message);
     const content = message?.content;
     if (Array.isArray(content) && content.length > 0) {
-      return content
-        .map((part) => {
+      // 照 Alma 的 jG：每段先 trim，段间按两侧是否中日韩标点决定是否插空格。
+      return joinSegments(
+        content.map((part) => {
           const text = asRecord(part)?.text;
           return typeof text === "string" ? text : "";
-        })
-        .join("");
+        }),
+      );
     }
     if (typeof content === "string" && content !== "") return content;
   }

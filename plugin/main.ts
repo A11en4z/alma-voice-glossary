@@ -6,27 +6,33 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  ALMA_BASE_URL,
   DATA_DIR,
   DEFAULT_WEIGHT,
+  DISPOSE_BUDGET_MS,
   ENABLE_CHECK_WAV_MS,
-  LOCAL_BASE_URL,
+  EXPORTS_DIR,
+  GLOSSARY_FILE,
+  HOST,
   LOG_FILE,
   MAX_HOTWORDS,
   MAX_SUPER_HOTWORDS,
   PANEL_ID,
   PANEL_MAX_ENTRIES,
   PLUGIN_ID,
+  PORT,
+  SETTINGS_TIMEOUT_MS,
   SETTING_FEATURE_ENABLED,
   SETTING_LOCAL_TOKEN,
   SETTING_SNAPSHOT,
   STATUS_BAR_ID,
   STATUS_TEXT_GLOSSARY_CORRUPT,
   STATUS_TEXT_NO_KEY,
-  STATUS_TEXT_PORT_BUSY,
   STATUS_TEXT_SETTINGS_UNREADABLE,
   UPSTREAM_TIMEOUT_MS,
   WEIGHT_MAX,
   WEIGHT_MIN,
+  portBusyText,
 } from "./constants.ts";
 import {
   addEntry,
@@ -54,7 +60,7 @@ import {
   verifyEnableSettings,
   writeAlmaSettings,
 } from "./settings-bridge.ts";
-import type { SettingsSnapshot } from "./settings-bridge.ts";
+import type { AlmaSettings, SettingsSnapshot } from "./settings-bridge.ts";
 import { StatusState, appendLogLine, redactSummary } from "./state.ts";
 import {
   buildPrimaryBody,
@@ -69,10 +75,32 @@ type NotificationType = "info" | "success" | "warning" | "error";
 
 type PluginRuntime = { dispose: () => Promise<void> };
 
+/**
+ * 失败收尾的三种结局，决定通知文案与本地服务/设置的最终状态：
+ * - untouched：全局设置没动过（首次启用前几步失败），语音保持原通道。
+ * - restored：已把全局设置恢复成启用前的原值，本地服务已关。
+ * - kept-running：本地服务继续运行、全局设置仍指向本插件（原本就启用着，关端口会把语音打断）。
+ */
+type EnableOutcome = "untouched" | "restored" | "kept-running";
+
+/** 只给单测用的注入点；生产代码调用 activate(context) 时全部取默认值。 */
+export type PluginDeps = {
+  fetchImpl?: typeof fetch;
+  almaBaseUrl?: string;
+  env?: Record<string, string | undefined>;
+  now?: () => Date;
+  localPort?: number;
+  settingsTimeoutMs?: number;
+  disposeBudgetMs?: number;
+  glossaryFile?: string;
+  logFile?: string;
+  exportsDir?: string;
+};
+
 // 进程内只激活一次；重复调用返回同一个句柄。
 let active: PluginRuntime | null = null;
 
-export async function activate(context: any): Promise<{ dispose: () => Promise<void> }> {
+export async function activate(context: any, deps: PluginDeps = {}): Promise<{ dispose: () => Promise<void> }> {
   if (active) {
     const existing = active;
     return {
@@ -83,7 +111,7 @@ export async function activate(context: any): Promise<{ dispose: () => Promise<v
   }
   let runtime: PluginRuntime;
   try {
-    runtime = await boot(context);
+    runtime = await boot(context, deps);
   } catch (error) {
     try {
       context?.logger?.error?.(`voice-glossary 激活失败：${redactSummary(describeError(error))}`);
@@ -104,16 +132,29 @@ export async function activate(context: any): Promise<{ dispose: () => Promise<v
   };
 }
 
-async function boot(context: any): Promise<PluginRuntime> {
+async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime> {
   const logger = context?.logger ?? console;
   const state = new StatusState();
+
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const almaBaseUrl = deps.almaBaseUrl ?? ALMA_BASE_URL;
+  const env = deps.env ?? process.env;
+  const now = deps.now ?? (() => new Date());
+  const localPort = deps.localPort ?? PORT;
+  const localBaseUrl = `http://127.0.0.1:${localPort}`;
+  const settingsTimeoutMs = deps.settingsTimeoutMs ?? SETTINGS_TIMEOUT_MS;
+  const disposeBudgetMs = deps.disposeBudgetMs ?? DISPOSE_BUDGET_MS;
+  const glossaryFile = deps.glossaryFile ?? GLOSSARY_FILE;
+  const logFile = deps.logFile ?? LOG_FILE;
+  const exportsDir = deps.exportsDir ?? EXPORTS_DIR;
+  const dataDir = typeof deps.glossaryFile === "string" ? path.dirname(glossaryFile) : DATA_DIR;
 
   let featureEnabled = false;
   let snapshot: SettingsSnapshot | null = null;
   let localToken = "";
   let apiKey: string | null = null;
   let disposed = false;
-  let enabling = false;
+  let mutating = false;
   let envWarned = false;
 
   let statusItem: any = null;
@@ -149,7 +190,7 @@ async function boot(context: any): Promise<PluginRuntime> {
   };
 
   const resolveUpstream = (): UpstreamEndpoint => {
-    const endpoint = resolveUpstreamEndpoint(process.env);
+    const endpoint = resolveUpstreamEndpoint(env);
     if (endpoint.ignoredReason && !envWarned) {
       envWarned = true;
       safeLog("warn", endpoint.ignoredReason);
@@ -166,7 +207,20 @@ async function boot(context: any): Promise<PluginRuntime> {
     },
     onStateChange: refreshStatus,
     log: (message) => safeLog("warn", message),
+    port: localPort,
+    host: HOST,
+    glossaryFile,
+    logFile,
   });
+
+  // -------------------------------------------------------------------------
+  // Alma 设置的读写（超时可注入，dispose 用它把耗时收进预算）
+  // -------------------------------------------------------------------------
+
+  const readSettings = (timeoutMs: number = settingsTimeoutMs) => readAlmaSettings(fetchImpl, almaBaseUrl, timeoutMs);
+
+  const writeSettings = (patch: Record<string, unknown>, timeoutMs: number = settingsTimeoutMs) =>
+    writeAlmaSettings(patch, fetchImpl, almaBaseUrl, timeoutMs);
 
   // -------------------------------------------------------------------------
   // 插件私有设置的读写（featureEnabled、快照、本地 token）
@@ -208,13 +262,28 @@ async function boot(context: any): Promise<PluginRuntime> {
   };
 
   // -------------------------------------------------------------------------
-  // 全局设置的恢复
+  // 快照与恢复
   // -------------------------------------------------------------------------
 
-  const restoreFromSnapshot = async (): Promise<{ ok: boolean; error?: string }> => {
+  /**
+   * 快照缺失时补抓一份：启用前的原始设置是停用命令唯一的恢复来源。
+   * 当前全局设置已经指向本插件时抓不到原值，只能如实记一条日志。
+   */
+  const ensureSnapshot = async (settings: AlmaSettings, reason: string): Promise<boolean> => {
+    if (snapshot) return true;
+    if (isLocalPointer(settings, localBaseUrl)) {
+      safeLog("warn", `${reason}：缺少设置快照，且当前全局设置已指向本插件，本次启用没有可恢复的原始设置`);
+      return false;
+    }
+    await persistSnapshot(captureSnapshot(settings, now()));
+    safeLog("info", `${reason}：缺少设置快照，已按当前全局设置补抓一份`);
+    return true;
+  };
+
+  const restoreFromSnapshot = async (timeoutMs: number = settingsTimeoutMs): Promise<{ ok: boolean; error?: string }> => {
     const patch = buildRestorePatch(snapshot);
     if (!patch) return { ok: false, error: "缺少设置快照" };
-    const result = await writeAlmaSettings(patch);
+    const result = await writeSettings(patch, timeoutMs);
     if (!result.ok) {
       safeLog("warn", `恢复 Alma 设置失败：${result.error}`);
       return { ok: false, error: result.error };
@@ -246,19 +315,19 @@ async function boot(context: any): Promise<PluginRuntime> {
     }, UPSTREAM_TIMEOUT_MS);
     const started = Date.now();
     try {
-      const result = await callUpstream({ url: endpoint.url, apiKey: key, body, signal: controller.signal });
+      const result = await callUpstream({ url: endpoint.url, apiKey: key, body, signal: controller.signal, fetchImpl });
       const elapsedMs = Date.now() - started;
       const errorCode = result.ok ? null : result.kind === "http" ? result.status : result.kind;
       appendLogLine(
         {
-          ts: new Date().toISOString(),
+          ts: now().toISOString(),
           event: "enableCheck",
           upstreamMs: elapsedMs,
           upstream: endpoint.label,
           errorCode,
           errorSummary: result.ok ? null : redactSummary(result.summary),
         },
-        LOG_FILE,
+        logFile,
       );
       if (result.ok) return { ok: true, reason: "" };
       if (result.kind === "http") {
@@ -274,14 +343,14 @@ async function boot(context: any): Promise<PluginRuntime> {
     } catch (error) {
       appendLogLine(
         {
-          ts: new Date().toISOString(),
+          ts: now().toISOString(),
           event: "enableCheck",
           upstreamMs: Date.now() - started,
           upstream: endpoint.label,
           errorCode: "exception",
           errorSummary: redactSummary(describeError(error)),
         },
-        LOG_FILE,
+        logFile,
       );
       return { ok: false, reason: "上游不可达" };
     } finally {
@@ -291,7 +360,7 @@ async function boot(context: any): Promise<PluginRuntime> {
 
   const selfCheck = async (): Promise<boolean> => {
     try {
-      const response = await fetch(`${LOCAL_BASE_URL}/healthz`, { signal: AbortSignal.timeout(1500) });
+      const response = await fetchImpl(`${localBaseUrl}/healthz`, { signal: AbortSignal.timeout(1500) });
       if (!response.ok) return false;
       const json: any = await response.json();
       return json?.ok === true;
@@ -304,37 +373,58 @@ async function boot(context: any): Promise<PluginRuntime> {
   // 启用 / 停用
   // -------------------------------------------------------------------------
 
-  const rollbackEnable = async (wasEnabled: boolean): Promise<void> => {
+  const failureNotice = (reason: string, outcome: EnableOutcome): string => {
+    if (outcome === "restored") {
+      return `启用失败：${reason}。已把 Alma 语音设置恢复为启用前的原值。`;
+    }
+    if (outcome === "kept-running") {
+      return `启用失败：${reason}。本地服务继续运行，全局设置仍指向本插件，语音转写可能失败；可执行停用命令恢复原设置，或在 Alma 语音设置里把识别通道切回 dashscope。`;
+    }
+    return `启用失败：${reason}。语音识别保持原通道；如需手动恢复，在 Alma 语音设置里把识别通道切回 dashscope。`;
+  };
+
+  /** 回滚：优先恢复快照并关服务；原本就启用着且恢复不了时不关服务，免得语音停在打不通的端口上。 */
+  const rollbackEnable = async (wasEnabled: boolean): Promise<EnableOutcome> => {
     const restored = await restoreFromSnapshot();
-    if (restored.ok) await persistSnapshot(null);
+    if (restored.ok) {
+      await persistSnapshot(null);
+      await server.stop();
+      await persistFeatureEnabled(false);
+      safeLog("info", wasEnabled ? "启用失败，已回滚到原设置" : "启用失败，已回滚");
+      return "restored";
+    }
+    if (wasEnabled) {
+      safeLog("warn", `启用失败且无法恢复原设置：${restored.error ?? "未知原因"}`);
+      return "kept-running";
+    }
     await server.stop();
     await persistFeatureEnabled(false);
-    if (wasEnabled) safeLog("info", "启用失败，已回滚到原设置");
+    return "untouched";
   };
 
   const runEnable = async (): Promise<Record<string, unknown>> => {
     if (disposed) return { ok: false, reason: "disposed" };
-    if (enabling) return { ok: false, reason: "busy" };
-    enabling = true;
+    if (mutating) return { ok: false, reason: "busy" };
+    mutating = true;
     const wasEnabled = featureEnabled === true;
-    const fail = (reason: string, code: string) => {
+    const fail = (reason: string, code: string, outcome: EnableOutcome) => {
       state.onEnableFailure(reason);
       refreshStatus();
-      notify(`启用失败：${reason}。语音识别保持原通道；如需手动恢复，在 Alma 语音设置里把识别通道切回 dashscope。`, "error");
+      notify(failureNotice(reason, outcome), "error");
       postPanelState();
-      return { ok: false, reason: code };
+      return { ok: false, reason: code, outcome };
     };
     try {
       const endpoint = resolveUpstream();
 
       // 1-2. 读全局设置与密钥
-      const read = await readAlmaSettings();
+      const read = await readSettings();
       if (!read.ok) {
-        return fail(STATUS_TEXT_SETTINGS_UNREADABLE, "settings_unreadable");
+        return fail(STATUS_TEXT_SETTINGS_UNREADABLE, "settings_unreadable", wasEnabled ? "kept-running" : "untouched");
       }
-      const key = readApiKey(read.settings, process.env);
+      const key = readApiKey(read.settings, env);
       if (!key) {
-        return fail(STATUS_TEXT_NO_KEY, "missing_api_key");
+        return fail(STATUS_TEXT_NO_KEY, "missing_api_key", wasEnabled ? "kept-running" : "untouched");
       }
       apiKey = key;
 
@@ -343,49 +433,59 @@ async function boot(context: any): Promise<PluginRuntime> {
         await persistToken(crypto.randomBytes(32).toString("hex"));
       }
 
-      // 4. 绑定端口（失败时全局设置保持不变）
+      // 4. 绑定端口（失败时全局设置保持不变；原本启用着则回滚原设置，别把语音留在打不通的端口上）
       if (!server.isListening()) {
         const started = await server.start();
         if (!started.ok) {
-          const reason = started.code === "EADDRINUSE" ? STATUS_TEXT_PORT_BUSY : `端口绑定失败（${started.code}）`;
-          return fail(reason, started.code);
+          const reason = started.code === "EADDRINUSE" ? portBusyText(localPort) : `端口绑定失败（${started.code}）`;
+          if (wasEnabled) {
+            const outcome = await rollbackEnable(true);
+            return fail(reason, started.code, outcome);
+          }
+          return fail(reason, started.code, "untouched");
         }
       }
 
       // 5. 上游连通校验（付费调用一次）
       const check = await checkUpstream(endpoint, key);
       if (!check.ok) {
+        if (wasEnabled) {
+          // 重新对齐时上游不通不该关本地服务：全局设置本来就指向本插件，关端口等于把语音打断。
+          return fail(check.reason, "upstream_check_failed", "kept-running");
+        }
         await server.stop();
-        return fail(check.reason, "upstream_check_failed");
+        return fail(check.reason, "upstream_check_failed", "untouched");
       }
 
-      // 6. 保存快照（仅当 featureEnabled 由 false 变 true）
+      // 6. 保存快照（featureEnabled 由 false 变 true 时存；重新对齐分支只在快照真的缺失时补抓）
       if (!wasEnabled) {
-        const before = await readAlmaSettings();
+        const before = await readSettings();
         if (!before.ok) {
           await server.stop();
-          return fail(STATUS_TEXT_SETTINGS_UNREADABLE, "settings_unreadable");
+          return fail(STATUS_TEXT_SETTINGS_UNREADABLE, "settings_unreadable", "untouched");
         }
-        await persistSnapshot(captureSnapshot(before.settings));
+        await persistSnapshot(captureSnapshot(before.settings, now()));
+      } else {
+        await ensureSnapshot(read.settings, "重新对齐启用");
       }
 
       // 7. 写全局设置
-      const put = await writeAlmaSettings(buildEnablePatch(localToken));
+      const put = await writeSettings(buildEnablePatch(localToken, localBaseUrl));
       if (!put.ok) {
-        await rollbackEnable(wasEnabled);
-        return fail(`写入 Alma 设置失败（${put.error}）`, "settings_write_failed");
+        const outcome = await rollbackEnable(wasEnabled);
+        return fail(`写入 Alma 设置失败（${put.error}）`, "settings_write_failed", outcome);
       }
 
       // 8. 回读确认
-      const after = await readAlmaSettings();
+      const after = await readSettings();
       if (!after.ok) {
-        await rollbackEnable(wasEnabled);
-        return fail(`回读 Alma 设置失败（${after.error}）`, "settings_read_failed");
+        const outcome = await rollbackEnable(wasEnabled);
+        return fail(`回读 Alma 设置失败（${after.error}）`, "settings_read_failed", outcome);
       }
-      const verify = verifyEnableSettings(after.settings, localToken);
+      const verify = verifyEnableSettings(after.settings, localToken, localBaseUrl);
       if (!verify.ok) {
-        await rollbackEnable(wasEnabled);
-        return fail(`设置未生效：${verify.problems.join("、")}`, "settings_verify_failed");
+        const outcome = await rollbackEnable(wasEnabled);
+        return fail(`设置未生效：${verify.problems.join("、")}`, "settings_verify_failed", outcome);
       }
 
       // 9. 持久化 + 状态栏 + 通知
@@ -394,42 +494,49 @@ async function boot(context: any): Promise<PluginRuntime> {
       refreshStatus();
       notify("语音术语库增强已启用：语音输入现在按本地术语库注入热词。", "success");
       postPanelState();
-      return { ok: true, featureEnabled: true, baseUrl: LOCAL_BASE_URL, upstream: endpoint.label };
+      return { ok: true, featureEnabled: true, baseUrl: localBaseUrl, upstream: endpoint.label };
     } catch (error) {
-      await rollbackEnable(wasEnabled);
-      return fail(`启用异常：${describeError(error)}`, "exception");
+      const outcome = await rollbackEnable(wasEnabled);
+      return fail(`启用异常：${describeError(error)}`, "exception", outcome);
     } finally {
-      enabling = false;
+      mutating = false;
     }
   };
 
   const runDisable = async (): Promise<Record<string, unknown>> => {
     if (disposed) return { ok: false, reason: "disposed" };
-    const read = await readAlmaSettings();
-    // 读不到设置时无法判断是否被用户改道，按仍指向本插件处理，避免语音停在打不通的端口上。
-    const shouldRestore = !read.ok || isLocalPointer(read.settings);
-    let restored = false;
-    let restoreError: string | null = null;
-    if (shouldRestore) {
-      const restore = await restoreFromSnapshot();
-      restored = restore.ok;
-      if (!restore.ok) restoreError = restore.error ?? "恢复失败";
+    if (mutating) return { ok: false, reason: "busy" };
+    mutating = true;
+    try {
+      const read = await readSettings();
+      // 读不到设置时无法判断是否被用户改道，按仍指向本插件处理，避免语音停在打不通的端口上。
+      const shouldRestore = !read.ok || isLocalPointer(read.settings, localBaseUrl);
+      let restored = false;
+      let restoreError: string | null = null;
+      if (shouldRestore) {
+        const restore = await restoreFromSnapshot();
+        restored = restore.ok;
+        if (!restore.ok) restoreError = restore.error ?? "恢复失败";
+      }
+      await server.stop();
+      await persistFeatureEnabled(false);
+      // 只有全局设置已经恢复（或本来就没指向本插件）才能清快照；恢复失败要留着，下次停用/激活还能再试。
+      if (restored || !shouldRestore) await persistSnapshot(null);
+      state.onDisabled();
+      refreshStatus();
+      if (restoreError) {
+        notify(
+          `停用完成，但恢复 Alma 设置失败：${restoreError}。请在 Alma 语音设置里把识别通道切回 dashscope。`,
+          "warning",
+        );
+      } else {
+        notify("语音术语库增强已停用，识别通道已恢复。", "success");
+      }
+      postPanelState();
+      return { ok: true, restored, settingsRestored: restored, warning: restoreError ?? null };
+    } finally {
+      mutating = false;
     }
-    await server.stop();
-    await persistFeatureEnabled(false);
-    if (restored || !shouldRestore) await persistSnapshot(null);
-    state.onDisabled();
-    refreshStatus();
-    if (restoreError) {
-      notify(
-        `停用完成，但恢复 Alma 设置失败：${restoreError}。请在 Alma 语音设置里把识别通道切回 dashscope。`,
-        "warning",
-      );
-    } else {
-      notify("语音术语库增强已停用，识别通道已恢复。", "success");
-    }
-    postPanelState();
-    return { ok: true, restored, settingsRestored: restored, warning: restoreError ?? null };
   };
 
   // -------------------------------------------------------------------------
@@ -466,7 +573,7 @@ async function boot(context: any): Promise<PluginRuntime> {
         added = merged.added;
         deduped = merged.deduped;
         return merged.entries;
-      });
+      }, glossaryFile);
       notify(
         `导入完成：新增 ${added} 条，去重 ${deduped} 条，跳过 ${parsed.skipped} 条，修正权重 ${parsed.repaired} 条。`,
         "success",
@@ -482,13 +589,13 @@ async function boot(context: any): Promise<PluginRuntime> {
   };
 
   const runExport = async (): Promise<Record<string, unknown>> => {
-    const glossary = readGlossary();
+    const glossary = readGlossary(glossaryFile);
     if (!glossary.ok) {
       notify("导出失败：术语库文件损坏，请先修复文件。", "error");
       return { ok: false, error: "glossary_corrupt" };
     }
     try {
-      const target = exportGlossary(glossary.entries);
+      const target = exportGlossary(glossary.entries, now(), exportsDir);
       notify(`已导出 ${glossary.entries.length} 条术语到 ${target}`, "success");
       return { ok: true, path: target, entries: glossary.entries.length };
     } catch (error) {
@@ -502,7 +609,7 @@ async function boot(context: any): Promise<PluginRuntime> {
   // -------------------------------------------------------------------------
 
   const buildPanelState = () => {
-    const glossary = readGlossary();
+    const glossary = readGlossary(glossaryFile);
     if (!glossary.ok) {
       return {
         type: "state",
@@ -517,8 +624,8 @@ async function boot(context: any): Promise<PluginRuntime> {
           weights: [WEIGHT_MIN, WEIGHT_MAX],
           defaultWeight: DEFAULT_WEIGHT,
         },
-        dataDir: DATA_DIR,
-        logFile: LOG_FILE,
+        dataDir,
+        logFile,
       };
     }
     const built = buildVocabulary(glossary.entries);
@@ -550,8 +657,8 @@ async function boot(context: any): Promise<PluginRuntime> {
         weights: [WEIGHT_MIN, WEIGHT_MAX],
         defaultWeight: DEFAULT_WEIGHT,
       },
-      dataDir: DATA_DIR,
-      logFile: LOG_FILE,
+      dataDir,
+      logFile,
     };
   };
 
@@ -621,7 +728,7 @@ async function boot(context: any): Promise<PluginRuntime> {
             return current;
           }
           return addEntry(current, term.value, weight.value, superHot);
-        });
+        }, glossaryFile);
       } catch (error) {
         postPanelFeedback(false, importError(error));
         return;
@@ -671,7 +778,7 @@ async function boot(context: any): Promise<PluginRuntime> {
         await mutateGlossary((current: GlossaryEntry[]) => {
           matched = current.some((entry) => termKey(entry.term) === termKey(rawTerm));
           return patchEntry(current, rawTerm, patch);
-        });
+        }, glossaryFile);
       } catch (error) {
         postPanelFeedback(false, importError(error));
         return;
@@ -690,7 +797,7 @@ async function boot(context: any): Promise<PluginRuntime> {
         await mutateGlossary((current: GlossaryEntry[]) => {
           matched = current.some((entry) => termKey(entry.term) === termKey(rawTerm));
           return deleteEntry(current, rawTerm);
-        });
+        }, glossaryFile);
       } catch (error) {
         postPanelFeedback(false, importError(error));
         return;
@@ -722,48 +829,70 @@ async function boot(context: any): Promise<PluginRuntime> {
   localToken = String((await readPrivate(SETTING_LOCAL_TOKEN, "")) ?? "");
   resolveUpstream();
 
-  const read = await readAlmaSettings();
+  let lastSettings: AlmaSettings | null = null;
+
+  /**
+   * 绑定失败、自检失败、对齐失败时的收尾：存在脏指向就把设置恢复回去并关掉 featureEnabled。
+   * 端口冲突且设置本来就没指向本插件时不改 featureEnabled（设计只要求脏指向时置 false），只把状态栏点亮。
+   */
+  const abandonActivate = async (reason: string, disableFeature: boolean = true): Promise<void> => {
+    let dirty = false;
+    try {
+      dirty = lastSettings !== null && isLocalPointer(lastSettings, localBaseUrl);
+    } catch {
+      dirty = false;
+    }
+    if (dirty) {
+      const restored = await restoreFromSnapshot();
+      if (restored.ok) await persistSnapshot(null);
+      else safeLog("warn", `激活失败后恢复设置失败：${restored.error ?? "未知原因"}`);
+    }
+    await server.stop();
+    if (disableFeature || dirty) await persistFeatureEnabled(false);
+    state.onEnableFailure(reason);
+    safeLog("warn", `激活时${reason}`);
+  };
+
+  const read = await readSettings();
   if (!read.ok) {
     // 读不到 Alma 设置时不监听端口
     state.onEnableFailure(STATUS_TEXT_SETTINGS_UNREADABLE);
     safeLog("warn", `激活时读不到 Alma 设置：${read.error}`);
   } else {
-    const dirty = isLocalPointer(read.settings);
-    apiKey = readApiKey(read.settings, process.env);
+    lastSettings = read.settings;
+    const dirty = isLocalPointer(read.settings, localBaseUrl);
+    apiKey = readApiKey(read.settings, env);
 
     if (featureEnabled) {
       if (!localToken) await persistToken(crypto.randomBytes(32).toString("hex"));
       const started = await server.start();
       if (!started.ok) {
-        const reason = started.code === "EADDRINUSE" ? STATUS_TEXT_PORT_BUSY : `端口绑定失败（${started.code}）`;
-        if (dirty) {
-          await restoreFromSnapshot();
-          await persistFeatureEnabled(false);
-        }
-        state.onEnableFailure(reason);
-        safeLog("warn", `激活时${reason}`);
+        const reason = started.code === "EADDRINUSE" ? portBusyText(localPort) : `端口绑定失败（${started.code}）`;
+        await abandonActivate(reason, false);
       } else {
         const healthy = await selfCheck();
         if (!healthy) {
-          if (dirty) await restoreFromSnapshot();
-          await server.stop();
-          await persistFeatureEnabled(false);
-          state.onEnableFailure("本地服务自检失败");
-          safeLog("warn", "激活时本地服务自检失败");
+          await abandonActivate("本地服务自检失败");
         } else {
-          const put = await writeAlmaSettings(buildEnablePatch(localToken));
+          // 快照是停用命令唯一的恢复来源：刷新或「停用插件后重新启用」都可能留下 featureEnabled=true 而快照缺失，
+          // 所以在写 buildEnablePatch 之前兜底补抓一次（已有快照时不覆盖）。
+          await ensureSnapshot(read.settings, "激活时");
+          const previousProvider = (read.settings.whisper as Record<string, unknown> | undefined)?.provider;
+          const put = await writeSettings(buildEnablePatch(localToken, localBaseUrl));
           let verified = false;
           if (put.ok) {
-            const after = await readAlmaSettings();
-            verified = after.ok && verifyEnableSettings(after.settings, localToken).ok;
+            const after = await readSettings();
+            verified = after.ok && verifyEnableSettings(after.settings, localToken, localBaseUrl).ok;
           }
           if (!verified) {
-            if (dirty) await restoreFromSnapshot();
-            await server.stop();
-            await persistFeatureEnabled(false);
-            state.onEnableFailure("写入 Alma 设置失败");
-            safeLog("warn", "激活时对齐全局设置失败");
+            await abandonActivate("写入 Alma 设置失败");
           } else {
+            if (previousProvider !== "openai-compatible") {
+              safeLog(
+                "info",
+                `启动对齐：whisper.provider 由 ${redactSummary(String(previousProvider ?? "未知"))} 改为 openai-compatible`,
+              );
+            }
             state.onEnabled();
           }
         }
@@ -847,26 +976,31 @@ async function boot(context: any): Promise<PluginRuntime> {
   registerCommand("export", "导出语音术语库", async () => runExport());
 
   // -------------------------------------------------------------------------
-  // dispose：先恢复设置再关端口
+  // dispose：先恢复设置再关端口，整段耗时收在 DISPOSE_BUDGET_MS 内
   // -------------------------------------------------------------------------
 
   const dispose = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
-    // 1-2. 当前全局设置仍指向本插件时恢复快照（超时 1500 毫秒，失败记日志后继续）
+    const deadline = Date.now() + disposeBudgetMs;
+    const remaining = () => Math.max(0, deadline - Date.now());
+    const budgetFor = (cap: number) => Math.max(1, Math.min(cap, remaining()));
+
+    // 1-2. 当前全局设置仍指向本插件时恢复快照（超时按剩余预算收紧，失败记日志后继续）。
+    // 这里不清空快照：dispose 不改 featureEnabled，插件刷新后 activate 会重新对齐（快照要继续留着），
+    // 用户「停用插件后再重新启用」时，停用命令还得靠它恢复原设置。
     try {
-      const latest = await readAlmaSettings();
-      if ((latest.ok && isLocalPointer(latest.settings)) || !latest.ok) {
-        const restored = await restoreFromSnapshot();
-        if (restored.ok) await persistSnapshot(null);
-        else safeLog("warn", `dispose 恢复设置失败：${restored.error ?? "未知原因"}`);
+      const latest = await readSettings(budgetFor(settingsTimeoutMs));
+      if ((latest.ok && isLocalPointer(latest.settings, localBaseUrl)) || !latest.ok) {
+        const restored = await restoreFromSnapshot(budgetFor(settingsTimeoutMs));
+        if (!restored.ok) safeLog("warn", `dispose 恢复设置失败：${restored.error ?? "未知原因"}`);
       }
     } catch (error) {
       safeLog("warn", `dispose 恢复设置异常：${describeError(error)}`);
     }
-    // 3-4. 关端口：close → closeIdleConnections → 等在途最多 2000 毫秒 → closeAllConnections
+    // 3-4. 关端口：close → closeIdleConnections → 等在途（受剩余预算约束）→ closeAllConnections
     try {
-      await server.stop();
+      await server.stop({ budgetMs: Math.max(200, remaining()) });
     } catch (error) {
       safeLog("warn", `dispose 关闭本地服务异常：${describeError(error)}`);
     }

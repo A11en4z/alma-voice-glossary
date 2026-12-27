@@ -276,6 +276,21 @@ test("mutateGlossary：以磁盘最新内容为基合并，外部编辑的改动
   }
 });
 
+test("writeGlossaryAtomic：改名失败时清掉临时文件并抛出原始错误", () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, "glossary.json");
+    // 让目标路径是一个目录：rename 必然失败（Windows 上 EPERM，POSIX 上 EISDIR/ENOTEMPTY）
+    fs.mkdirSync(file);
+    assert.throws(() => writeGlossaryAtomic([entry("Magpie")], file));
+    const leftovers = fs.readdirSync(dir).filter((name) => name.includes(".tmp-"));
+    assert.deepEqual(leftovers, [], "失败后不留临时文件");
+    assert.ok(fs.statSync(file).isDirectory(), "目标路径没有被破坏");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("mutateGlossary：术语库损坏时拒绝写盘并抛出 glossary_corrupt", async () => {
   const dir = tempDir();
   try {
@@ -286,6 +301,112 @@ test("mutateGlossary：术语库损坏时拒绝写盘并抛出 glossary_corrupt"
       (error: any) => error?.code === "glossary_corrupt",
     );
     assert.equal(fs.readFileSync(file, "utf-8"), "{ broken", "损坏文件不被改写");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mutateGlossary：只改写本次动到的词条，外部编辑器写的违规条目原样保留", async () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, "glossary.json");
+    // 外部编辑器写进三条：一条合法、一条权重越界（10）、一条超长（16 字）
+    fs.writeFileSync(
+      file,
+      JSON.stringify(
+        {
+          version: 1,
+          entries: [
+            { term: "Magpie", weight: 4, superHot: false, enabled: true },
+            { term: "手动加的词", weight: 10, superHot: false, enabled: true },
+            { term: "一二三四五六七八九十一二三四五六", weight: 3, superHot: false, enabled: true },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+
+    await mutateGlossary((current) => addEntry(current, "Alma", 3), file);
+
+    const raw = JSON.parse(fs.readFileSync(file, "utf-8"));
+    assert.deepEqual(
+      raw.entries.map((e: any) => e.term),
+      ["Magpie", "手动加的词", "一二三四五六七八九十一二三四五六", "Alma"],
+      "违规条目没有被静默删掉，新词条追加在末尾",
+    );
+    assert.equal(raw.entries[1].weight, 10, "违规条目原样写回");
+    assert.equal(raw.entries[2].weight, 3);
+
+    // 只改 Magpie 的权重：违规条目仍在，Alma 的改动也保留
+    await mutateGlossary((current) => patchEntry(current, "Magpie", { weight: 5 }), file);
+    const again = JSON.parse(fs.readFileSync(file, "utf-8"));
+    assert.deepEqual(
+      again.entries.map((e: any) => e.term),
+      ["Magpie", "手动加的词", "一二三四五六七八九十一二三四五六", "Alma"],
+    );
+    assert.equal(again.entries[0].weight, 5);
+
+    // 删除 Magpie：只剩它被删，违规条目仍然在
+    await mutateGlossary((current) => deleteEntry(current, "magpie"), file);
+    const removed = JSON.parse(fs.readFileSync(file, "utf-8"));
+    assert.deepEqual(
+      removed.entries.map((e: any) => e.term),
+      ["手动加的词", "一二三四五六七八九十一二三四五六", "Alma"],
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mutateGlossary：重名条目跟着主条目走，删除时大小写变体一起清掉", async () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, "glossary.json");
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          { term: "Magpie", weight: 4, superHot: false, enabled: true },
+          { term: "magpie", weight: 2, superHot: false, enabled: true },
+        ],
+      }),
+      "utf-8",
+    );
+
+    await mutateGlossary((current) => addEntry(current, "Alma"), file);
+    const kept = JSON.parse(fs.readFileSync(file, "utf-8"));
+    assert.deepEqual(
+      kept.entries.map((e: any) => e.term),
+      ["Magpie", "magpie", "Alma"],
+      "主条目还在时，外部写的同名条目原样保留",
+    );
+
+    await mutateGlossary((current) => deleteEntry(current, "Magpie"), file);
+    const deleted = JSON.parse(fs.readFileSync(file, "utf-8"));
+    assert.deepEqual(
+      deleted.entries.map((e: any) => e.term),
+      ["Alma"],
+      "删掉 Magpie 时同名变体一起消失，不会变成删不掉",
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mutateGlossary：本次操作没改动任何词条时不写盘", async () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, "glossary.json");
+    fs.writeFileSync(file, JSON.stringify({ version: 1, entries: [{ term: "Magpie" }] }), "utf-8");
+    const before = fs.readFileSync(file, "utf-8");
+
+    // 重复新增与删除不存在的词都不改任何条目
+    await mutateGlossary((current) => current, file);
+    await mutateGlossary((current) => deleteEntry(current, "不存在"), file);
+    assert.equal(fs.readFileSync(file, "utf-8"), before, "no-op 不重写文件（连字段补齐都不做）");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -372,6 +493,27 @@ test("parseImportText：JSON 导入修正违规权重并统计跳过，损坏 JS
   assert.equal(parseImportText(JSON.stringify({ version: 2, entries: [] })).ok, false);
   assert.equal(parseImportText(JSON.stringify({ version: 1, entries: [] })).ok, false);
   assert.equal(parseImportText("   \n  ").ok, false);
+});
+
+test("parseImportText：以 [ 开头的非法 JSON 回落到逐行文本，以 { 开头仍整次拒绝", () => {
+  const lines = parseImportText("[一期]播报\n[二期]播报\n");
+  assert.equal(lines.ok, true);
+  assert.deepEqual(
+    lines.ok && lines.entries.map((e) => e.term),
+    ["[一期]播报", "[二期]播报"],
+  );
+
+  const jsonArray = parseImportText(JSON.stringify([{ term: "Magpie" }, { term: "Alma" }]));
+  assert.equal(jsonArray.ok, true);
+  assert.deepEqual(
+    jsonArray.ok && jsonArray.entries.map((e) => e.term),
+    ["Magpie", "Alma"],
+  );
+
+  // 以 { 开头但 JSON 语法错误：整次拒绝，不回落成词条
+  assert.equal(parseImportText("{ not json").ok, false);
+  assert.equal(parseImportText('{"version":1}').ok, false, "缺 entries 数组");
+  assert.equal(parseImportText('{"version":1,"entries":"x"}').ok, false);
 });
 
 test("mergeImported：追加合并且不覆盖现有词条，重复项计入去重", () => {

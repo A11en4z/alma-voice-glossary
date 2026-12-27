@@ -1,0 +1,905 @@
+// 编排层（main.ts）：用假 context + 回环假 /api/settings 服务 + 回环桩上游，跑通
+// 启用/停用/激活/释放/面板消息/导入导出，覆盖 B2、M1、M4 与「停用后再启用」的回归。
+// 不联网、不计费、不占用 23901、不碰 ~/.config/alma/voice-glossary。
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { MODEL_PRIMARY } from "../plugin/constants.ts";
+import { activate } from "../plugin/main.ts";
+import type { PluginDeps } from "../plugin/main.ts";
+import { buildSilentWav, resolveUpstreamEndpoint } from "../plugin/upstream.ts";
+
+const TEST_DASH_KEY = "unit-test-dashscope-key";
+const BOUNDARY = "----VgMainBoundary";
+const pluginDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "plugin");
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs: number = 2000, label: string = "条件"): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (predicate()) return;
+    await sleep(10);
+  }
+  throw new Error(`等待${label}超时（${timeoutMs} 毫秒）`);
+}
+
+function originalSettings(): Record<string, any> {
+  return {
+    whisper: { enabled: true, model: "small", language: "zh", provider: "dashscope" },
+    speechProviders: { dashscope: { apiKey: "dashscope-key-in-settings" }, "openai-compatible": null },
+    llm: { model: "whatever" },
+  };
+}
+
+/** 复刻 Alma 的 PUT /api/settings 深合并语义：对象递归合并，null 覆盖。 */
+function mergeDeep(base: any, patch: any): any {
+  if (patch === null || typeof patch !== "object" || Array.isArray(patch)) return patch;
+  const out: any = base && typeof base === "object" && !Array.isArray(base) ? { ...base } : {};
+  for (const [key, value] of Object.entries(patch)) out[key] = mergeDeep(out[key], value);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 回环假服务：Alma 设置与上游桩
+// ---------------------------------------------------------------------------
+
+async function startAlmaStub(initial: Record<string, any>) {
+  const state: any = { settings: structuredClone(initial), puts: [] as any[], hang: false, failPutTimes: 0 };
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const reply = () => {
+        if (res.writableEnded || res.destroyed) return;
+        if (req.url !== "/api/settings") {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "not_found" }));
+          return;
+        }
+        if (req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(state.settings));
+          return;
+        }
+        if (req.method === "PUT") {
+          const patch = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          if (state.failPutTimes > 0) {
+            state.failPutTimes -= 1;
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "settings_write_failed" }));
+            return;
+          }
+          state.puts.push(patch);
+          state.settings = mergeDeep(state.settings, patch);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(405, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "method_not_allowed" }));
+      };
+      if (state.hang) {
+        const timer = setTimeout(reply, 10000);
+        timer.unref?.();
+        return;
+      }
+      reply();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  state.url = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+  state.close = () =>
+    new Promise<void>((resolve) => {
+      server.closeAllConnections?.();
+      server.close(() => resolve());
+    });
+  return state;
+}
+
+async function startUpstreamStub() {
+  const state: any = { calls: [] as any[], status: 200, text: "桩文本", hang: false };
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      let body: any = null;
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        body = null;
+      }
+      state.calls.push({ model: String(body?.model ?? ""), body });
+      if (state.hang) return;
+      if (state.status !== 200) {
+        res.writeHead(state.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "stub error" } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ output: { text: state.text }, usage: { duration: 1, input_tokens: 5, output_tokens: 2 } }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  // `ALMA_VOICE_GLOSSARY_UPSTREAM` 只认 `http://127.0.0.1:<port>` 形式，不能带路径。
+  state.url = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+  state.close = () =>
+    new Promise<void>((resolve) => {
+      server.closeAllConnections?.();
+      server.close(() => resolve());
+    });
+  return state;
+}
+
+// ---------------------------------------------------------------------------
+// 假 context
+// ---------------------------------------------------------------------------
+
+function makeContext() {
+  const store = new Map<string, unknown>();
+  const notifications: Array<{ message: string; type: string }> = [];
+  const statusItems: any[] = [];
+  const panels: any[] = [];
+  const commands = new Map<string, (...args: any[]) => Promise<any>>();
+  const logs: string[] = [];
+  const context: any = {
+    extensionPath: pluginDir,
+    logger: {
+      info: (message: string) => logs.push(`info ${message}`),
+      warn: (message: string) => logs.push(`warn ${message}`),
+      error: (message: string) => logs.push(`error ${message}`),
+    },
+    settings: {
+      get: async (key: string, fallback: unknown) => (store.has(key) ? store.get(key) : fallback),
+      update: async (key: string, value: unknown) => {
+        store.set(key, value);
+      },
+    },
+    ui: {
+      showNotification: (message: string, options?: { type?: string }) => {
+        notifications.push({ message, type: options?.type ?? "info" });
+      },
+      createStatusBarItem: (options: any) => {
+        const item: any = {
+          id: options.id,
+          text: "",
+          tooltip: "",
+          command: "",
+          visible: false,
+          disposed: false,
+          show() {
+            item.visible = true;
+          },
+          dispose() {
+            item.disposed = true;
+          },
+        };
+        statusItems.push(item);
+        return item;
+      },
+      createPanel: (options: any) => {
+        let listener: ((message: any) => unknown) | null = null;
+        const panel: any = {
+          id: options.id,
+          html: options.html,
+          posted: [] as any[],
+          shown: false,
+          disposed: false,
+          postMessage: (message: any) => panel.posted.push(message),
+          onMessage: (callback: (message: any) => unknown) => {
+            listener = callback;
+            return {
+              dispose() {
+                listener = null;
+              },
+            };
+          },
+          show() {
+            panel.shown = true;
+          },
+          dispose() {
+            panel.disposed = true;
+          },
+          /** 测试侧模拟面板发来的消息。 */
+          emit: async (message: any) => {
+            if (listener) await listener(message);
+          },
+        };
+        panels.push(panel);
+        return panel;
+      },
+      showInputBox: async () => "",
+    },
+    commands: {
+      register: (id: string, options: any) => {
+        commands.set(id, options.handler);
+        return {
+          dispose: () => commands.delete(id),
+        };
+      },
+    },
+  };
+  return { context, store, notifications, statusItems, panels, commands, logs };
+}
+
+// ---------------------------------------------------------------------------
+// 夹具
+// ---------------------------------------------------------------------------
+
+async function setup(
+  options: { settings?: Record<string, any>; store?: Record<string, unknown>; deps?: Partial<PluginDeps>; localPort?: number } = {},
+) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vg-main-test-"));
+  const glossaryFile = path.join(dir, "glossary.json");
+  const logFile = path.join(dir, "logs", "voice-glossary.log");
+  const exportsDir = path.join(dir, "exports");
+  const localPort = options.localPort ?? (await freePort());
+  const alma = await startAlmaStub(options.settings ?? originalSettings());
+  const upstream = await startUpstreamStub();
+  const ctx = makeContext();
+  for (const [key, value] of Object.entries(options.store ?? {})) ctx.store.set(key, value);
+
+  const deps: PluginDeps = {
+    almaBaseUrl: alma.url,
+    env: { DASHSCOPE_API_KEY: TEST_DASH_KEY, ALMA_VOICE_GLOSSARY_UPSTREAM: upstream.url },
+    localPort,
+    glossaryFile,
+    logFile,
+    exportsDir,
+    ...(options.deps ?? {}),
+  };
+  const handle = await activate(ctx.context, deps);
+  const localBaseUrl = `http://127.0.0.1:${localPort}`;
+  // 兜底：上游覆盖必须真的生效，否则启用流程会打真实百炼端点（既慢又可能计费）。
+  const endpoint = resolveUpstreamEndpoint(deps.env);
+  if (endpoint.label !== "stub" || endpoint.url !== upstream.url) {
+    throw new Error(`上游桩没接上：label=${endpoint.label} url=${endpoint.url}`);
+  }
+  return {
+    dir,
+    glossaryFile,
+    logFile,
+    exportsDir,
+    localPort,
+    localBaseUrl,
+    alma,
+    upstream,
+    deps,
+    handle,
+    ...ctx,
+    enable: async () => ctx.commands.get("enable")!(),
+    disable: async () => ctx.commands.get("disable")!(),
+    dispose: async () => {
+      await handle.dispose();
+    },
+    transcribe: async () => transcribeLocal(localBaseUrl, String(ctx.store.get("localToken") ?? "")),
+    teardown: async () => {
+      await handle.dispose();
+      await alma.close();
+      await upstream.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function transcribeLocal(base: string, token: string): Promise<{ status: number; json: any }> {
+  const audio = Buffer.from(buildSilentWav(200, 16000, 1));
+  const chunks: Buffer[] = [];
+  const push = (text: string) => chunks.push(Buffer.from(text, "utf8"));
+  push(`--${BOUNDARY}\r\n`);
+  push('Content-Disposition: form-data; name="file"; filename="speech.wav"\r\n');
+  push("Content-Type: audio/wav\r\n\r\n");
+  chunks.push(audio);
+  push("\r\n");
+  push(`--${BOUNDARY}\r\n`);
+  push('Content-Disposition: form-data; name="language"\r\n\r\n');
+  push("zh\r\n");
+  push(`--${BOUNDARY}--\r\n`);
+  const response = await fetch(`${base}/audio/transcriptions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": `multipart/form-data; boundary=${BOUNDARY}` },
+    body: Buffer.concat(chunks),
+  });
+  const text = await response.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: response.status, json };
+}
+
+// ---------------------------------------------------------------------------
+// activate：未启用
+// ---------------------------------------------------------------------------
+
+test("编排：featureEnabled=false 时不监听端口，状态栏未启用，命令与面板都注册", async () => {
+  const h = await setup();
+  try {
+    assert.equal(h.statusItems[0].id, "voice-glossary-status");
+    assert.equal(h.statusItems[0].text, "未启用");
+    assert.equal(h.statusItems[0].visible, true);
+    assert.equal(h.statusItems[0].command, "voice-glossary.openPanel");
+    assert.deepEqual([...h.commands.keys()].sort(), ["disable", "enable", "export", "import", "openPanel"]);
+    assert.equal(h.panels.length, 1);
+    assert.ok(String(h.panels[0].html).includes("语音术语库"), "panel.html 从 extensionPath 读到了");
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`), "未启用不监听端口");
+    assert.equal(h.alma.puts.length, 0, "未启用时不改全局设置");
+    // 上游接线：ALMA_VOICE_GLOSSARY_UPSTREAM 生效后 tooltip 显示测试上游
+    assert.ok(h.statusItems[0].tooltip.includes("上游：测试上游"));
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：未启用但设置残留指向本插件时，activate 立即恢复快照并清空它", async () => {
+  const localPort = await freePort();
+  const dirty = originalSettings();
+  dirty.whisper.provider = "openai-compatible";
+  dirty.speechProviders["openai-compatible"] = { baseUrl: `http://127.0.0.1:${localPort}`, apiKey: "old-token" };
+  const h = await setup({
+    settings: dirty,
+    localPort,
+    store: {
+      localToken: "b".repeat(64),
+      settingsSnapshot: { whisper: originalSettings().whisper, openaiCompatible: null, capturedAt: "2026-12-27T00:00:00.000Z" },
+    },
+  });
+  try {
+    assert.equal(h.alma.settings.whisper.provider, "dashscope");
+    assert.equal(h.alma.settings.speechProviders["openai-compatible"], null);
+    assert.equal(h.store.get("settingsSnapshot"), null);
+    assert.equal(h.statusItems[0].text, "未启用");
+  } finally {
+    await h.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 启用 / 停用
+// ---------------------------------------------------------------------------
+
+test("编排：启用成功写入全局设置并回读确认，状态栏变为术语库增强", async () => {
+  const h = await setup();
+  try {
+    const result = await h.enable();
+    assert.equal(result.ok, true);
+    assert.equal(result.baseUrl, h.localBaseUrl);
+    assert.equal(result.upstream, "stub");
+
+    const token = String(h.store.get("localToken"));
+    assert.equal(token.length, 64);
+
+    const settings = h.alma.settings;
+    assert.equal(settings.whisper.provider, "openai-compatible");
+    assert.equal(settings.whisper.model, "small", "不碰 whisper 的其他键");
+    assert.equal(settings.whisper.language, "zh");
+    assert.equal(settings.speechProviders["openai-compatible"].baseUrl, h.localBaseUrl);
+    assert.equal(settings.speechProviders["openai-compatible"].apiKey, token);
+    assert.equal(settings.speechProviders.dashscope.apiKey, "dashscope-key-in-settings", "不碰百炼密钥");
+    assert.deepEqual(settings.llm, { model: "whatever" }, "不碰无关设置");
+
+    const snapshot = h.store.get("settingsSnapshot") as any;
+    assert.equal(snapshot.whisper.provider, "dashscope", "快照存启用前的 whisper");
+    assert.equal(snapshot.openaiCompatible, null);
+    assert.equal(JSON.stringify(snapshot).includes(TEST_DASH_KEY), false, "快照不含百炼密钥");
+    assert.equal(JSON.stringify(snapshot).includes("dashscope-key-in-settings"), false);
+    assert.equal(h.store.get("featureEnabled"), true);
+    assert.equal(h.statusItems[0].text, "术语库增强");
+
+    const health = await fetch(`${h.localBaseUrl}/healthz`).then((response) => response.json());
+    assert.deepEqual(health, { ok: true, featureEnabled: true, state: "enhanced", glossary: "ok", upstream: "stub" });
+
+    assert.equal(h.upstream.calls.length, 1, "启用只做一次上游连通校验");
+    assert.equal(h.upstream.calls[0].model, MODEL_PRIMARY);
+    assert.equal("vocabulary" in h.upstream.calls[0].body.parameters, false, "校验请求不带热词");
+
+    const notice = h.notifications.find((item) => item.type === "success");
+    assert.ok(notice && notice.message.includes("已启用"));
+
+    const raw = fs.readFileSync(h.logFile, "utf-8");
+    assert.ok(raw.includes("enableCheck"));
+    assert.equal(raw.includes(TEST_DASH_KEY), false, "日志不含百炼密钥");
+    assert.equal(raw.includes(token), false, "日志不含本地 token");
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：端口被占用时启用失败，全局设置不变，状态栏与通知说明端口冲突", async () => {
+  const h = await setup();
+  const blocker = net.createServer();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      blocker.once("error", reject);
+      blocker.listen(h.localPort, "127.0.0.1", resolve);
+    });
+    const result = await h.enable();
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "EADDRINUSE");
+    assert.equal(h.alma.puts.length, 0, "没写全局设置");
+    assert.equal(h.alma.settings.whisper.provider, "dashscope");
+    assert.equal(h.statusItems[0].text, `错误：端口 ${h.localPort} 被占用`);
+    const notice = h.notifications.find((item) => item.type === "error");
+    assert.ok(notice && notice.message.includes("被占用"));
+    assert.equal(h.upstream.calls.length, 0, "端口都没绑上，不调上游（不花钱）");
+    assert.equal(h.store.get("featureEnabled") ?? false, false);
+  } finally {
+    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    await h.teardown();
+  }
+});
+
+test("编排：启用 → 停用 → 再启用之后本地服务仍能转写 200（B1 回归）", async () => {
+  const h = await setup();
+  try {
+    assert.equal((await h.enable()).ok, true);
+    const first = await h.transcribe();
+    assert.equal(first.status, 200);
+    assert.equal(first.json.text, "桩文本");
+
+    const disabled = await h.disable();
+    assert.equal(disabled.ok, true);
+    assert.equal(disabled.settingsRestored, true);
+    assert.equal(h.alma.settings.whisper.provider, "dashscope");
+    assert.equal(h.alma.settings.speechProviders["openai-compatible"], null);
+    assert.equal(h.statusItems[0].text, "未启用");
+    assert.equal(h.store.get("featureEnabled"), false);
+    assert.equal(h.store.get("settingsSnapshot"), null);
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`), "停用后端口释放");
+
+    assert.equal((await h.enable()).ok, true, "第二次启用");
+    const second = await h.transcribe();
+    assert.equal(second.status, 200, "停用后再启用不能 503");
+    assert.equal(second.json.text, "桩文本");
+    assert.equal(h.statusItems[0].text, "术语库增强");
+    assert.equal(h.alma.settings.whisper.provider, "openai-compatible");
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：停用时全局设置已被用户改成别的通道就不覆盖，只关本地服务", async () => {
+  const h = await setup();
+  try {
+    assert.equal((await h.enable()).ok, true);
+    // 用户在 Alma 设置界面里手动把识别通道切回 dashscope
+    h.alma.settings.whisper.provider = "dashscope";
+    const putsBefore = h.alma.puts.length;
+    const disabled = await h.disable();
+    assert.equal(disabled.ok, true);
+    assert.equal(h.alma.puts.length, putsBefore, "不覆盖用户的通道选择");
+    assert.equal(h.alma.settings.whisper.provider, "dashscope");
+    assert.equal(h.store.get("featureEnabled"), false);
+    assert.equal(h.store.get("settingsSnapshot"), null, "没有脏指向时也清掉快照");
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`));
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：已启用时再次执行启用走重新对齐分支，不覆盖快照", async () => {
+  const h = await setup();
+  try {
+    assert.equal((await h.enable()).ok, true);
+    const snapshotBefore = JSON.stringify(h.store.get("settingsSnapshot"));
+    const again = await h.enable();
+    assert.equal(again.ok, true);
+    assert.equal(JSON.stringify(h.store.get("settingsSnapshot")), snapshotBefore, "不把插件自己写的值存成快照");
+    assert.equal(h.alma.settings.whisper.provider, "openai-compatible");
+    const disabled = await h.disable();
+    assert.equal(disabled.settingsRestored, true);
+    assert.equal(h.alma.settings.whisper.provider, "dashscope");
+  } finally {
+    await h.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 失败语义（M4）
+// ---------------------------------------------------------------------------
+
+test("编排：首次启用时上游 401，设置保持原样、本地服务关掉、通知说保持原通道", async () => {
+  const h = await setup();
+  try {
+    h.upstream.status = 401;
+    const result = await h.enable();
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "upstream_check_failed");
+    assert.equal(result.outcome, "untouched");
+    assert.equal(h.alma.puts.length, 0);
+    assert.equal(h.alma.settings.whisper.provider, "dashscope");
+    assert.equal(h.statusItems[0].text, "错误：百炼密钥无效（HTTP 401）");
+    const notice = h.notifications.find((item) => item.type === "error");
+    assert.ok(notice && notice.message.includes("保持原通道"));
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`), "失败后本地服务已关");
+    assert.equal(h.store.get("featureEnabled") ?? false, false);
+    assert.equal(fs.readFileSync(h.logFile, "utf-8").includes(TEST_DASH_KEY), false);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：重新对齐启用失败时不关本地服务，通知与状态与实际一致（M4 回归）", async () => {
+  const h = await setup();
+  try {
+    assert.equal((await h.enable()).ok, true);
+    h.upstream.status = 401;
+    const again = await h.enable();
+    assert.equal(again.ok, false);
+    assert.equal(again.outcome, "kept-running");
+
+    const health = await fetch(`${h.localBaseUrl}/healthz`).then((response) => response.json());
+    assert.equal(health.ok, true, "重新对齐失败不该把本地服务关掉");
+    assert.equal(h.alma.settings.whisper.provider, "openai-compatible", "设置仍指向本插件");
+    assert.equal(h.store.get("featureEnabled"), true);
+    assert.equal(h.statusItems[0].text, "错误：百炼密钥无效（HTTP 401）");
+
+    const notice = h.notifications.filter((item) => item.type === "error").pop();
+    assert.ok(notice && notice.message.includes("本地服务继续运行"));
+    assert.equal(notice!.message.includes("保持原通道"), false, "不能说语音保持原通道");
+
+    const disabled = await h.disable();
+    assert.equal(disabled.settingsRestored, true, "用户仍能靠停用命令恢复原设置");
+    assert.equal(h.alma.settings.whisper.provider, "dashscope");
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：写入 Alma 设置失败时回滚原设置并关本地服务，通知说明已恢复原值", async () => {
+  const h = await setup();
+  try {
+    // 只有首次 PUT 失败，回滚时的那次 PUT 正常
+    h.alma.failPutTimes = 1;
+    const result = await h.enable();
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "settings_write_failed");
+    assert.equal(result.outcome, "restored");
+    assert.equal(h.alma.settings.whisper.provider, "dashscope");
+    assert.equal(h.statusItems[0].text, "错误：写入 Alma 设置失败（HTTP 500）");
+    const notice = h.notifications.find((item) => item.type === "error");
+    assert.ok(notice && notice.message.includes("恢复为启用前的原值"));
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`), "回滚后本地服务已关");
+    assert.equal(h.store.get("featureEnabled") ?? false, false);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：回滚也写不进设置时如实提示，并把本地服务关掉（首次启用）", async () => {
+  const h = await setup();
+  try {
+    h.alma.failPutTimes = 99;
+    const result = await h.enable();
+    assert.equal(result.ok, false);
+    assert.equal(result.outcome, "untouched");
+    assert.equal(h.alma.settings.whisper.provider, "dashscope", "PUT 全失败，全局设置没变");
+    const notice = h.notifications.find((item) => item.type === "error");
+    assert.ok(notice && notice.message.includes("保持原通道"));
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`));
+  } finally {
+    await h.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// B2：dispose 保留快照、activate 补抓快照
+// ---------------------------------------------------------------------------
+
+test("编排：dispose 之后重新 activate（featureEnabled=true）再停用仍能恢复原设置（B2 回归）", async () => {
+  const h = await setup();
+  try {
+    assert.equal((await h.enable()).ok, true);
+    assert.equal(h.alma.settings.whisper.provider, "openai-compatible");
+
+    // 模拟插件刷新：dispose 恢复原设置，但保留快照与 featureEnabled
+    await h.dispose();
+    assert.equal(h.alma.settings.whisper.provider, "dashscope", "dispose 先把原设置还回去");
+    assert.equal(h.alma.settings.speechProviders["openai-compatible"], null);
+    assert.equal(h.store.get("featureEnabled"), true, "dispose 不改 featureEnabled");
+    const snapshotAfterDispose = h.store.get("settingsSnapshot") as any;
+    assert.ok(snapshotAfterDispose, "dispose 成功后不清空快照");
+    assert.equal(snapshotAfterDispose.whisper.provider, "dashscope");
+
+    // 新实例接管：activate 重新对齐
+    const again = await activate(h.context, h.deps);
+    try {
+      assert.equal(h.alma.settings.whisper.provider, "openai-compatible", "activate 重新对齐");
+      assert.equal(h.statusItems[h.statusItems.length - 1].text, "术语库增强");
+
+      const disabled = await h.disable();
+      assert.equal(disabled.ok, true);
+      assert.equal(disabled.settingsRestored, true, "刷新之后停用命令仍能恢复原设置");
+      assert.equal(h.alma.settings.whisper.provider, "dashscope");
+      assert.equal(h.alma.settings.speechProviders["openai-compatible"], null);
+      assert.equal(h.alma.settings.whisper.model, "small");
+      assert.equal(h.store.get("settingsSnapshot"), null, "停用成功恢复之后才清空快照");
+    } finally {
+      await again.dispose();
+    }
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：featureEnabled=true 但快照缺失时 activate 先补抓快照，之后停用仍能恢复（B2 兜底）", async () => {
+  const h = await setup({ store: { featureEnabled: true, localToken: "t".repeat(64) } });
+  try {
+    // activate 时全局设置还是原值（dashscope），正好是要留下的快照
+    assert.equal(h.alma.settings.whisper.provider, "openai-compatible", "activate 对齐到本插件");
+    const snapshot = h.store.get("settingsSnapshot") as any;
+    assert.ok(snapshot, "补抓了快照");
+    assert.equal(snapshot.whisper.provider, "dashscope");
+    assert.equal(snapshot.openaiCompatible, null);
+    assert.equal(h.statusItems[0].text, "术语库增强");
+
+    const disabled = await h.disable();
+    assert.equal(disabled.settingsRestored, true);
+    assert.equal(h.alma.settings.whisper.provider, "dashscope");
+    assert.equal(h.alma.settings.speechProviders["openai-compatible"], null);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：快照缺失且设置已指向本插件时，activate 不抓脏快照，停用时如实告警", async () => {
+  const localPort = await freePort();
+  const token = "a".repeat(64);
+  const dirty = originalSettings();
+  dirty.whisper.provider = "openai-compatible";
+  dirty.speechProviders["openai-compatible"] = { baseUrl: `http://127.0.0.1:${localPort}`, apiKey: token };
+  const h = await setup({
+    settings: dirty,
+    localPort,
+    store: { featureEnabled: true, localToken: token },
+  });
+  try {
+    assert.equal(h.store.get("settingsSnapshot") ?? null, null, "指向本插件的设置不能当原值快照存下来");
+    assert.ok(h.logs.some((line) => line.includes("没有可恢复的原始设置")));
+    assert.equal(h.statusItems[0].text, "术语库增强");
+
+    const disabled = await h.disable();
+    assert.equal(disabled.ok, true);
+    assert.equal(disabled.settingsRestored, false);
+    assert.ok(String(disabled.warning).includes("缺少设置快照"));
+    const notice = h.notifications.filter((item) => item.type === "warning").pop();
+    assert.ok(notice && notice.message.includes("恢复 Alma 设置失败"));
+    assert.equal(h.alma.settings.whisper.provider, "openai-compatible", "无处可取时不改全局设置");
+    assert.equal(h.store.get("featureEnabled"), false);
+  } finally {
+    await h.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 面板消息与命令
+// ---------------------------------------------------------------------------
+
+test("编排：面板消息处理词条新增/改写/删除与非法输入", async () => {
+  const h = await setup();
+  try {
+    const panel = h.panels[0];
+    await panel.emit({ type: "ready" });
+    const first = panel.posted.find((item: any) => item.type === "state");
+    assert.equal(first.glossary.state, "ok");
+    assert.deepEqual(first.glossary.entries, []);
+    assert.equal(first.featureEnabled, false);
+    assert.equal(first.status.text, "未启用");
+    assert.equal(first.limits.maxHotwords, 2000);
+
+    await panel.emit({ type: "add", term: "  Magpie ", weight: 5, superHot: true });
+    let entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.deepEqual(entries, [{ term: "Magpie", weight: 5, superHot: true, enabled: true }]);
+
+    await panel.emit({ type: "add", term: "magpie" });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.ok === false && item.text.includes("已存在")));
+
+    await panel.emit({ type: "add", term: "" });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.ok === false && item.text.includes("术语为空")));
+
+    await panel.emit({ type: "add", term: "Alma", weight: 9 });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.ok === false && item.text.includes("权重")));
+
+    await panel.emit({ type: "add", term: "Alma", weight: "4" });
+    await panel.emit({ type: "update", term: "Magpie" });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("没有要修改的字段")));
+
+    await panel.emit({ type: "update", term: "Magpie", weight: 2, enabled: false });
+    entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.equal(entries[0].weight, 2);
+    assert.equal(entries[0].enabled, false);
+    assert.equal(entries[0].superHot, true, "没传的字段保持不变");
+
+    await panel.emit({ type: "update", term: "Magpie", superHot: "yes" });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("布尔")));
+
+    await panel.emit({ type: "update", term: "不存在", weight: 3 });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.ok === false && item.text.includes("未找到")));
+
+    await panel.emit({ type: "remove", term: "MAGPIE" });
+    entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.deepEqual(entries, []);
+
+    await panel.emit({ type: "nope" });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("未知操作")));
+
+    // 面板上的「清空后计数」：hotwords 与 superHotwords 回到 0
+    const lastState = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.equal(lastState.glossary.hotwords, 0);
+    assert.equal(lastState.glossary.total, 0);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：面板写入不动外部编辑器写的违规词条（M2 回归）", async () => {
+  const h = await setup();
+  try {
+    fs.writeFileSync(
+      h.glossaryFile,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          { term: "Magpie", weight: 4, superHot: false, enabled: true },
+          { term: "手动加的词", weight: 10, superHot: false, enabled: true },
+        ],
+      }),
+      "utf-8",
+    );
+    const panel = h.panels[0];
+    await panel.emit({ type: "ready" });
+    const state = panel.posted.find((item: any) => item.type === "state");
+    assert.equal(state.glossary.skipped, 1, "读盘仍把违规条目算作跳过");
+
+    await panel.emit({ type: "add", term: "Alma", weight: 3 });
+    const entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.deepEqual(
+      entries.map((item: any) => item.term),
+      ["Magpie", "手动加的词", "Alma"],
+      "违规条目没有被面板写盘删掉",
+    );
+    assert.equal(entries[1].weight, 10);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：术语库损坏时面板拒绝写盘，文件不被改写，导出也失败", async () => {
+  const h = await setup();
+  try {
+    fs.writeFileSync(h.glossaryFile, "{ broken", "utf-8");
+    const panel = h.panels[0];
+    await panel.emit({ type: "ready" });
+    const state = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.equal(state.glossary.state, "corrupt");
+
+    await panel.emit({ type: "add", term: "Magpie" });
+    assert.ok(
+      panel.posted.some((item: any) => item.type === "feedback" && item.ok === false && item.text.includes("术语库文件损坏")),
+    );
+    assert.equal(fs.readFileSync(h.glossaryFile, "utf-8"), "{ broken", "损坏文件不被改写");
+
+    const exported = await h.commands.get("export")!();
+    assert.equal(exported.ok, false);
+    assert.equal(exported.error, "glossary_corrupt");
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：导入命令追加合并、导出命令写出文件并通知路径，缺文件与空路径如实反馈", async () => {
+  const h = await setup();
+  try {
+    const importFile = path.join(h.dir, "import.json");
+    fs.writeFileSync(
+      importFile,
+      JSON.stringify({ version: 1, entries: [{ term: "Magpie", weight: 5 }, { term: "祺元", weight: 4, superHot: true }] }),
+      "utf-8",
+    );
+
+    const imported = await h.commands.get("import")!(importFile);
+    assert.equal(imported.ok, true);
+    assert.equal(imported.added, 2);
+    assert.ok(h.notifications.some((item) => item.message.includes("导入完成")));
+
+    const again = await h.commands.get("import")!(importFile);
+    assert.equal(again.ok, true);
+    assert.equal(again.added, 0);
+    assert.equal(again.deduped, 2);
+
+    const exported = await h.commands.get("export")!();
+    assert.equal(exported.ok, true);
+    assert.equal(exported.entries, 2);
+    assert.ok(String(exported.path).startsWith(h.exportsDir));
+    assert.ok(fs.existsSync(String(exported.path)));
+    const roundTrip = JSON.parse(fs.readFileSync(String(exported.path), "utf-8"));
+    assert.equal(roundTrip.version, 1);
+    assert.deepEqual(
+      roundTrip.entries.map((item: any) => item.term),
+      ["Magpie", "祺元"],
+    );
+
+    const cancelled = await h.commands.get("import")!();
+    assert.deepEqual(cancelled, { ok: false, cancelled: true });
+
+    const missing = await h.commands.get("import")!(path.join(h.dir, "nope.json"));
+    assert.equal(missing.ok, false);
+    assert.equal(missing.error, "read_failed");
+  } finally {
+    await h.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// dispose
+// ---------------------------------------------------------------------------
+
+test("编排：dispose 释放状态栏、面板与命令，端口不再监听", async () => {
+  const h = await setup();
+  try {
+    assert.equal(h.statusItems[0].visible, true);
+    assert.equal(h.commands.size, 5);
+    await h.dispose();
+    assert.equal(h.statusItems[0].disposed, true);
+    assert.equal(h.panels[0].disposed, true);
+    assert.equal(h.commands.size, 0);
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`));
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：dispose 在预算内返回，即使 Alma 设置接口很慢且有待处理请求（M1 回归）", async () => {
+  const h = await setup({ deps: { disposeBudgetMs: 700, settingsTimeoutMs: 400 } });
+  try {
+    assert.equal((await h.enable()).ok, true);
+    const token = String(h.store.get("localToken"));
+
+    // 挂一个在途转写请求（桩上游不响应）
+    h.upstream.hang = true;
+    const inflight = transcribeLocal(h.localBaseUrl, token).catch(() => null);
+    await waitFor(() => h.upstream.calls.length === 2, 3000, "上游收到在途转写");
+
+    // Alma 设置接口变慢，dispose 的读/写都会撞到超时
+    h.alma.hang = true;
+    const started = Date.now();
+    await h.dispose();
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 1600, `dispose 应在预算内返回，实际 ${elapsed} 毫秒`);
+
+    await inflight;
+    assert.ok(h.logs.some((line) => line.includes("dispose")), "慢响应被记进日志");
+  } finally {
+    await h.teardown();
+  }
+});
