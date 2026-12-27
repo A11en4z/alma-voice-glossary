@@ -3,6 +3,9 @@
 import {
   MODEL_FALLBACK,
   MODEL_PRIMARY,
+  SUGGEST_PATH,
+  SUGGEST_URL,
+  UPSTREAM_PATH,
   UPSTREAM_TEST_ENV,
   UPSTREAM_TEST_PATTERN,
   UPSTREAM_URL,
@@ -12,7 +15,10 @@ export type AudioFormat = "wav" | "mp3" | "opus";
 export type UpstreamLabel = "dashscope" | "stub";
 
 export type UpstreamEndpoint = {
+  /** 识别端点。 */
   url: string;
+  /** 文本生成端点（候选词提取），与识别端点同 host、同 region、同一把密钥。 */
+  suggestUrl: string;
   label: UpstreamLabel;
   /** 环境变量存在但不符合回环规则时，这里带上说明，调用方用它决定是否 warn。 */
   ignoredReason: string | null;
@@ -28,19 +34,30 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 // 端点与地址
 // ---------------------------------------------------------------------------
 
-/** 默认百炼北京端点；`ALMA_VOICE_GLOSSARY_UPSTREAM` 只认回环桩地址，不匹配时忽略并带上说明。 */
+/**
+ * 默认百炼北京端点；`ALMA_VOICE_GLOSSARY_UPSTREAM` 只认回环桩的裸 origin，不匹配时忽略并带上说明。
+ * 覆盖生效时两条链路都把各自的标准路径接到裸 origin 后面（识别 `/api/v1/services/aigc/multimodal-generation/generation`、
+ * 候选提取 `/api/v1/services/aigc/text-generation/generation`），桩服务按路径与请求体的 `model` 字段区分。
+ */
 export function resolveUpstreamEndpoint(env: Record<string, string | undefined> = process.env): UpstreamEndpoint {
   const raw = env?.[UPSTREAM_TEST_ENV];
   if (raw === undefined || raw === null) {
-    return { url: UPSTREAM_URL, label: "dashscope", ignoredReason: null };
+    return { url: UPSTREAM_URL, suggestUrl: SUGGEST_URL, label: "dashscope", ignoredReason: null };
   }
   const value = String(raw).trim();
   if (UPSTREAM_TEST_PATTERN.test(value)) {
-    return { url: value, label: "stub", ignoredReason: null };
+    const origin = value.replace(/\/+$/, "");
+    return {
+      url: `${origin}${UPSTREAM_PATH}`,
+      suggestUrl: `${origin}${SUGGEST_PATH}`,
+      label: "stub",
+      ignoredReason: null,
+    };
   }
   // 设了环境变量但不匹配回环规则（含空串、带路径、非回环主机）一律忽略并 warn，免得设错变量名时无声无息。
   return {
     url: UPSTREAM_URL,
+    suggestUrl: SUGGEST_URL,
     label: "dashscope",
     ignoredReason:
       value === ""

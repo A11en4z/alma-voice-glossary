@@ -136,13 +136,13 @@ Alma 语音术语库让中文口述里的专有名词按用户维护的写法转
 
 面板「候选词条」区每条显示名字、「可能识别成：xxx」、说明与出现次数，有 `heard` 的默认勾选，下面是「加入所选」与「忽略所选」两个按钮。加入新术语时按默认权重 4、非超级热词、启用写入，带上 `heard` 与 `note`；词库里已有同名术语时只补 `heard` 与空 `note`，不改动权重、超级热词开关与启用状态。加入后候选从候选文件移除，下一次转写即生效。
 
-模型用百炼文本模型，默认 `qwen-turbo`，模型名是常量。端点是百炼文本生成端点，与识别端点同 host、同 `region=cn`、同一把密钥，密钥读取顺序不变。同一时刻只跑一次提取，运行中再来的转写直接跳过，单次超时 8 秒。面板提供「转写后自动推荐候选词」开关，默认开，状态持久化在插件私有设置；关掉后插件不发文本给文本模型。
+模型用百炼文本模型 `qwen-flash`，模型名是常量。实测 `qwen-turbo` 在当前百炼账号下返回 HTTP 404 `InvalidParameter / Model not exist`，`qwen-plus` 与 `qwen-flash` 可用，取更快的 `qwen-flash`（702 毫秒，`qwen-plus` 为 1448 毫秒）。端点是百炼文本生成端点，与识别端点同 host、同 `region=cn`、同一把密钥，密钥读取顺序不变。同一时刻只跑一次提取，运行中再来的转写直接跳过，单次超时 8 秒。面板提供「转写后自动推荐候选词」开关，默认开，状态持久化在插件私有设置；关掉后插件不发文本给文本模型。
 
 ### 隐私与费用
 
 候选推荐开启时，本次转写文本会发给同一个百炼账号的文本模型。文本只在进程内传递，不落盘、不进日志、不进错误响应与通知。音频仍然只发识别端点，文本只发百炼文本生成端点，不发任何 OpenAI/GPT/Codex 相关服务。
 
-费用按公开单价估算（待核实）：`qwen-turbo` 输入约 0.3 元每百万 tokens、输出约 0.6 元每百万 tokens，单次输入约 600 tokens、输出约 150 tokens，单次约 0.00027 元，1000 次约 0.27 元，比识别链路低一个量级。模型名、响应形态与单价要等一次真实调用确认。
+费用按公开单价估算（待核实）：单次输入约 600 tokens、输出约 150 tokens，`qwen-flash` 的公开单价尚未核实，核实后按实际单价折算。模型名与响应形态已由真实调用确认：`output.choices[0].message.content` 是字符串，`usage` 含 `input_tokens`、`output_tokens` 与 `total_tokens`。
 
 ### 不做
 
@@ -173,14 +173,14 @@ Alma 语音术语库让中文口述里的专有名词按用户维护的写法转
 - App: Alma 语音术语库（插件 id `voice-glossary`）
 - User level: Developer
 - Platform: Windows，Alma 桌面版 0.4.3077
-- Budget: 现有百炼账号按量付费；10 秒口述、200 热词约 0.00012 美元（1000 次约 0.83 元），500 与 2000 热词单次约 0.0019 元，降级单次约 0.0023 元；候选提取单次约 0.00027 元（1000 次约 0.27 元，公开单价估算，待核实）
+- Budget: 现有百炼账号按量付费；10 秒口述、200 热词约 0.00012 美元（1000 次约 0.83 元），500 与 2000 热词单次约 0.0019 元，降级单次约 0.0023 元；候选提取用 `qwen-flash`，单次约 600 输入 tokens 与 150 输出 tokens，单价待核实
 - Timeline: 未指定
 - Mode: Guided
 - Constraints: 不修改 Alma 服务端源码；不用 OpenAI/GPT/Codex；术语库存本地；密钥不写入术语库文件、日志、错误响应与源码；转写文本只发百炼文本生成端点且不落盘；实现交给 herdr 里的编码 agent
-- Decisions: 热词走本地术语库加即时热词；识别模型 `qwen-audio-3.1-asr-flash`；中间层为插件内本地转写服务；术语库文件 `~/.config/alma/voice-glossary/glossary.json`；两档链路加显式失败；改全局设置走 `PUT /api/settings`；密钥默认复用 `speechProviders.dashscope.apiKey`；只写元数据日志；v2 的 `heard` 只做展示与精确替换；候选词用百炼文本模型提取、用户勾选后才写词库；转写文本不落盘
+- Decisions: 热词走本地术语库加即时热词；识别模型 `qwen-audio-3.1-asr-flash`；中间层为插件内本地转写服务；术语库文件 `~/.config/alma/voice-glossary/glossary.json`；两档链路加显式失败；改全局设置走 `PUT /api/settings`；密钥默认复用 `speechProviders.dashscope.apiKey`；只写元数据日志；v2 的 `heard` 只做展示与精确替换；候选词用百炼文本模型 `qwen-flash` 提取、用户勾选后才写词库；转写文本不落盘
 - Source files: `docs/research-AlmaVoiceGlossary.md`；`docs/spike1-bun-plugin.md`；`docs/spike2-client-timing.md`；`docs/spike3-upstream-cost.md`；`D:\Alma\alma-server\lib\server.mjs`；`D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`；`D:\HuiYi\work\src\src\HuiYi.Core\Glossary.cs`、`GlossaryCandidates.cs`、`GlossaryCandidatesWindow.cs`（只读参考）
-- Open questions: 桌面客户端 5 项（`PUT /api/settings` 后生效延迟、是否强制 `openai-compatible.apiKey` 非空、转写超时值、真实录音格式与请求头、正常退出是否调用 `dispose`）；上游 base64 音频体积上限；上游 token 在 500 条热词后封顶的机制；文本模型 `qwen-turbo` 在当前账号下是否可用、真实响应形态与单价；候选推荐与易听成写法纠正的默认开关取值
-- Next stage: MVP 实现与验收已完成（见 `docs/acceptance-AlmaVoiceGlossary.md`）；v2 增量的需求与设计已写完，等老板确认默认开关与文本模型后进实现
+- Open questions: 桌面客户端 5 项（`PUT /api/settings` 后生效延迟、是否强制 `openai-compatible.apiKey` 非空、转写超时值、真实录音格式与请求头、正常退出是否调用 `dispose`）；上游 base64 音频体积上限；上游 token 在 500 条热词后封顶的机制；文本模型 `qwen-flash` 的公开单价待核实；候选推荐与易听成写法纠正的默认开关取值
+- Next stage: MVP 实现与验收已完成（见 `docs/acceptance-AlmaVoiceGlossary.md`）；v2 增量的需求与设计已写完，文本模型已定为 `qwen-flash`，等老板确认默认开关取值后进实现
 
 ---
 

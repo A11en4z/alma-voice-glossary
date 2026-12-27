@@ -9,6 +9,7 @@ import {
   addEntry,
   backupCorruptGlossary,
   buildVocabulary,
+  checkHeardSubmission,
   countInvalidSameTerm,
   deleteEntry,
   exportGlossary,
@@ -17,6 +18,7 @@ import {
   mutateGlossary,
   normalizeEntries,
   normalizeEntry,
+  normalizeHeard,
   parseGlossaryText,
   parseImportText,
   patchEntry,
@@ -591,4 +593,169 @@ test("formatExport + exportGlossary：导出 JSON 可原样导入，条目字段
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// v2：heard 与 note 字段
+// ---------------------------------------------------------------------------
+
+test("normalizeHeard：trim、丢空串与与术语相同的项、按 termKey 去重；类型不符或某项非法即违规", () => {
+  assert.deepEqual(normalizeHeard(undefined, "核信接口"), { ok: true, value: [] });
+  assert.deepEqual(normalizeHeard(null, "核信接口"), { ok: true, value: [] });
+  assert.deepEqual(normalizeHeard([" 和信接口 ", "", "   ", "核信接口", "和信接口"], "核信接口"), {
+    ok: true,
+    value: ["和信接口"],
+  });
+  assert.deepEqual(normalizeHeard(["Make Pie", "make pie"], "Magpie"), { ok: true, value: ["Make Pie"] });
+  assert.equal(normalizeHeard("不是数组", "核信接口").ok, false);
+  assert.equal(normalizeHeard([42], "核信接口").ok, false);
+  assert.equal(normalizeHeard(["一二三四五六七八九十一二三四五六"], "核信接口").ok, false, "单项超过 15 个字符");
+  const nine = Array.from({ length: 9 }, (_, index) => `错写${index}`);
+  const tooMany = normalizeHeard(nine, "核信接口");
+  assert.equal(tooMany.ok, false);
+  assert.ok(!tooMany.ok && tooMany.reason.includes("8"));
+});
+
+test("normalizeEntry：heard 与 note 缺失时不写回空字段，旧格式词条字段不变（AC12）", () => {
+  const legacy = normalizeEntry({ term: "Magpie", weight: 4, superHot: false, enabled: true });
+  assert.equal(legacy.ok, true);
+  assert.deepEqual(legacy.ok && legacy.value.entry, { term: "Magpie", weight: 4, superHot: false, enabled: true });
+  assert.equal(legacy.ok && "heard" in legacy.value.entry, false);
+
+  const withHeard = normalizeEntry({
+    term: "核信接口",
+    weight: 4,
+    heard: [" 和信接口 ", "和信接口", "核信接口"],
+    note: " 内部接口名 ",
+  });
+  assert.equal(withHeard.ok, true);
+  assert.deepEqual(withHeard.ok && withHeard.value.entry.heard, ["和信接口"]);
+  assert.equal(withHeard.ok && withHeard.value.entry.note, "内部接口名");
+
+  // note 不是字符串按空串处理；过长截断到 60 字符
+  const badNote = normalizeEntry({ term: "Alma", note: 42 });
+  assert.equal(badNote.ok, true);
+  assert.equal(badNote.ok && "note" in badNote.value.entry, false);
+  const longNote = normalizeEntry({ term: "Alma", note: "说明".repeat(50) });
+  assert.equal(longNote.ok, true);
+  assert.equal(longNote.ok && String(longNote.value.entry.note).length, 60);
+});
+
+test("normalizeEntry：heard 违规时整条词条按违规处理（读盘跳过、面板拒绝）", () => {
+  assert.equal(normalizeEntry({ term: "核信接口", heard: "不是数组" }).ok, false);
+  assert.equal(normalizeEntry({ term: "核信接口", heard: ["超长超长超长超长超长超长超长超长的写法"] }).ok, false);
+  const nine = Array.from({ length: 9 }, (_, index) => `错写${index}`);
+  assert.equal(normalizeEntry({ term: "核信接口", heard: nine }).ok, false);
+
+  const parsed = parseGlossaryText(
+    JSON.stringify({
+      version: 1,
+      entries: [
+        { term: "核信接口", heard: ["和信接口"] },
+        { term: "违规词条", heard: 42 },
+      ],
+    }),
+  );
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.ok && parsed.entries.length, 1);
+  assert.equal(parsed.ok && parsed.skipped, 1);
+});
+
+test("checkHeardSubmission：与别的词条术语相同、或被别的词条声明都拒绝；本词条自己不算", () => {
+  const entries: GlossaryEntry[] = [
+    entry("核信接口", { heard: ["和信接口"] }),
+    entry("Alma", { heard: ["Omer"] }),
+    entry("停用词", { heard: ["停用错写"], enabled: false }),
+  ];
+  assert.equal(checkHeardSubmission(entries, "新词", ["全新的错写"]), null);
+  const alreadyDeclared = checkHeardSubmission(entries, "新词", ["和信接口"]);
+  assert.ok(alreadyDeclared && alreadyDeclared.reason.includes("已被词条「核信接口」声明"));
+  const sameTerm = checkHeardSubmission(entries, "新词", ["Alma"]);
+  assert.ok(sameTerm && sameTerm.reason.includes("与词条「Alma」的术语相同"));
+  const declared = checkHeardSubmission(entries, "新词", ["omer"]);
+  assert.ok(declared && declared.reason.includes("已被词条「Alma」声明"));
+  const declaredByDisabled = checkHeardSubmission(entries, "新词", ["停用错写"]);
+  assert.ok(declaredByDisabled && declaredByDisabled.reason.includes("停用词"));
+  // 编辑自己的 heard 时，同名条目自己不算冲突
+  assert.equal(checkHeardSubmission(entries, "核信接口", ["和信接口", "何信接口"]), null);
+});
+
+test("addEntry / patchEntry：带上并改写 heard 与 note，清空时删掉字段（AC12）", () => {
+  let entries = addEntry([], "核信接口", 4, false, { heard: ["和信接口"], note: "内部接口名" });
+  assert.deepEqual(entries[0], {
+    term: "核信接口",
+    weight: 4,
+    superHot: false,
+    enabled: true,
+    heard: ["和信接口"],
+    note: "内部接口名",
+  });
+  entries = patchEntry(entries, "核信接口", { heard: ["和信接口", "何信接口"] });
+  assert.deepEqual(entries[0].heard, ["和信接口", "何信接口"]);
+  entries = patchEntry(entries, "核信接口", { heard: [] });
+  assert.equal("heard" in entries[0], false);
+  entries = patchEntry(entries, "核信接口", { note: "  " });
+  assert.equal("note" in entries[0], false);
+
+  const plain = addEntry([], "Magpie");
+  assert.equal("heard" in plain[0], false);
+  assert.equal("note" in plain[0], false);
+});
+
+test("mutateGlossary：面板写盘落规范化后的 heard，外部违规条目里的 heard 原样保留（AC12）", async () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, "glossary.json");
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          { term: "核信接口", weight: 4, superHot: false, enabled: true, heard: ["和信接口"] },
+          { term: "外部违规", weight: 10, superHot: false, enabled: true, heard: ["外部错写"] },
+        ],
+      }),
+      "utf-8",
+    );
+
+    await mutateGlossary(
+      (current) => patchEntry(current, "核信接口", { heard: ["和信接口", "何信接口"] }),
+      file,
+    );
+    const raw = JSON.parse(fs.readFileSync(file, "utf-8"));
+    assert.deepEqual(raw.entries[0].heard, ["和信接口", "何信接口"]);
+    assert.deepEqual(raw.entries[1].heard, ["外部错写"], "违规条目连带它的 heard 原样写回");
+    assert.equal(raw.entries[1].weight, 10);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("导入导出带 heard 与 note：导出后导入不丢，纯文本导入不带 heard（AC12）", () => {
+  const entries = [
+    entry("核信接口", { heard: ["和信接口"], note: "内部接口名" }),
+    entry("Magpie", { weight: 5 }),
+  ];
+  const text = formatExport(entries);
+  const reimport = parseImportText(text);
+  assert.equal(reimport.ok, true);
+  assert.deepEqual(
+    reimport.ok && reimport.entries[0].heard,
+    ["和信接口"],
+  );
+  assert.equal(reimport.ok && reimport.entries[0].note, "内部接口名");
+  assert.equal(reimport.ok && "heard" in (reimport.entries[1] as Record<string, unknown>), false);
+
+  const plain = parseImportText("核信接口\nMagpie\n");
+  assert.equal(plain.ok, true);
+  assert.equal(plain.ok && "heard" in (plain.entries[0] as Record<string, unknown>), false, "纯文本导入不带 heard");
+});
+
+test("buildVocabulary：heard 不进 vocabulary 也不占额度", () => {
+  const built = buildVocabulary([
+    entry("核信接口", { heard: ["和信接口", "何信接口"], weight: 4 }),
+    entry("只有写法", { enabled: false, heard: ["写法"] }),
+  ]);
+  assert.deepEqual(built.vocabulary, { 核信接口: 4 });
+  assert.equal(built.hotwords, 1);
 });

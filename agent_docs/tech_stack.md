@@ -25,7 +25,7 @@ Last verified: 2026-12
 
 ## AI Runtime
 
-- Provider/runtime: 阿里云百炼（DashScope），固定 `region=cn`。识别端点 `https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation`（主链路 `qwen-audio-3.1-asr-flash`，降级链路 `qwen3-asr-flash`）；候选提取端点 `https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation`（默认 `qwen-turbo`，可用性待实测）。
+- Provider/runtime: 阿里云百炼（DashScope），固定 `region=cn`。识别端点 `https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation`（主链路 `qwen-audio-3.1-asr-flash`，降级链路 `qwen3-asr-flash`）；候选提取端点 `https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation`（默认 `qwen-flash`）。**2026-12-27 实测**：`qwen-turbo` 在该账号返回 HTTP 404 `InvalidParameter / Model not exist`；同端点 `qwen-plus`（1.45 s）与 `qwen-flash`（0.70 s）可用，`parameters.result_format: "message"` 被接受，返回 `output.choices[0].message.content` 为**字符串**、`usage` 为 `{input_tokens, output_tokens, total_tokens, prompt_tokens_details}`。老板已确认改用 `qwen-flash`，`constants.ts` 的 `SUGGEST_MODEL` 已改；再换模型只改这一行。
 - Model can see:
   - Public: 无
   - User-owned: 用户口述音频、multipart 的 `language`、启用词条的术语与权重；候选推荐开启时还有本次转写文本与启用词条的术语名（含说明）

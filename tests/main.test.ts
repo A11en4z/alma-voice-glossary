@@ -10,7 +10,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { MODEL_PRIMARY } from "../plugin/constants.ts";
+import { MODEL_PRIMARY, SUGGEST_MODEL } from "../plugin/constants.ts";
+import { writeCandidatesAtomic } from "../plugin/candidates.ts";
 import { activate } from "../plugin/main.ts";
 import type { PluginDeps } from "../plugin/main.ts";
 import { buildSilentWav, resolveUpstreamEndpoint } from "../plugin/upstream.ts";
@@ -168,19 +169,57 @@ async function startAlmaStub(
   return state;
 }
 
+/**
+ * 回环桩上游：按请求路径区分识别（`…/multimodal-generation/generation`）与候选提取（`…/text-generation/generation`）。
+ * `env` 里的 `ALMA_VOICE_GLOSSARY_UPSTREAM` 只认裸 origin，插件自己把标准路径接在后面。
+ */
 async function startUpstreamStub() {
-  const state: any = { calls: [] as any[], status: 200, text: "桩文本", hang: false };
+  const state: any = {
+    calls: [] as any[],
+    suggestCalls: [] as any[],
+    paths: [] as string[],
+    status: 200,
+    text: "桩文本",
+    hang: false,
+    suggestStatus: 200,
+    suggestText: "[]",
+    suggestHang: false,
+    suggestAborted: 0,
+  };
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
+    res.on("close", () => {
+      if (!res.writableEnded) state.suggestAborted += 1;
+    });
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
+      const requestPath = req.url ?? "";
+      state.paths.push(requestPath);
       let body: any = null;
       try {
         body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       } catch {
         body = null;
       }
-      state.calls.push({ model: String(body?.model ?? ""), body });
+      const entry = { path: requestPath, model: String(body?.model ?? ""), body };
+      if (requestPath.includes("text-generation")) {
+        state.suggestCalls.push(entry);
+        if (state.suggestHang) return;
+        if (state.suggestStatus !== 200) {
+          res.writeHead(state.suggestStatus, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "stub suggest error" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            output: { choices: [{ message: { content: [{ text: state.suggestText }] } }] },
+            usage: { input_tokens: 120, output_tokens: 30 },
+          }),
+        );
+        return;
+      }
+      state.calls.push(entry);
       if (state.hang) return;
       if (state.status !== 200) {
         res.writeHead(state.status, { "Content-Type": "application/json" });
@@ -315,6 +354,8 @@ async function setup(
   const glossaryFile = path.join(dir, "glossary.json");
   const logFile = path.join(dir, "logs", "voice-glossary.log");
   const exportsDir = path.join(dir, "exports");
+  const candidatesFile = path.join(dir, "candidates.json");
+  const dismissedFile = path.join(dir, "glossary-dismissed.json");
   const localPort = options.localPort ?? (await freePort());
   const alma = await startAlmaStub(options.settings ?? originalSettings(), {
     port: options.almaPort,
@@ -335,6 +376,8 @@ async function setup(
     glossaryFile,
     logFile,
     exportsDir,
+    candidatesFile,
+    dismissedFile,
     ...(options.deps ?? {}),
   };
   // 启动竞态：Alma 的 HTTP API 在 activate 进行到一半时才开始监听。
@@ -348,16 +391,33 @@ async function setup(
   }
   const handle = await activate(ctx.context, deps);
   const localBaseUrl = `http://127.0.0.1:${localPort}`;
+  const suggestLogLines = (): any[] => {
+    if (!fs.existsSync(logFile)) return [];
+    return fs
+      .readFileSync(logFile, "utf-8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((line) => line.event === "suggest");
+  };
   // 兜底：上游覆盖必须真的生效，否则启用流程会打真实百炼端点（既慢又可能计费）。
+  // 覆盖值只能是裸 origin，插件自己把两条链路的路径接在后面。
   const endpoint = resolveUpstreamEndpoint(deps.env);
-  if (endpoint.label !== "stub" || endpoint.url !== upstream.url) {
-    throw new Error(`上游桩没接上：label=${endpoint.label} url=${endpoint.url}`);
+  if (
+    endpoint.label !== "stub" ||
+    !endpoint.url.startsWith(`${upstream.url}/`) ||
+    !endpoint.suggestUrl.startsWith(`${upstream.url}/`)
+  ) {
+    throw new Error(`上游桩没接上：label=${endpoint.label} url=${endpoint.url} suggestUrl=${endpoint.suggestUrl}`);
   }
   return {
     dir,
     glossaryFile,
     logFile,
     exportsDir,
+    candidatesFile,
+    dismissedFile,
     localPort,
     localBaseUrl,
     alma,
@@ -371,6 +431,22 @@ async function setup(
       await handle.dispose();
     },
     transcribe: async () => transcribeLocal(localBaseUrl, String(ctx.store.get("localToken") ?? "")),
+    /** 等到候选提取写完日志行（异步，响应写出之后才跑）；`count` 是期望累计的 suggest 行数。 */
+    waitForSuggestLog: async (count: number = 1, timeoutMs: number = 3000): Promise<any> => {
+      let found: any = null;
+      await waitFor(
+        () => {
+          const all = suggestLogLines();
+          if (all.length < count) return false;
+          found = all[all.length - 1];
+          return true;
+        },
+        timeoutMs,
+        `候选提取日志（第 ${count} 行）`,
+      );
+      return found;
+    },
+    suggestLogLines: (): any[] => suggestLogLines(),
     teardown: async () => {
       if (listenTimer !== null) {
         clearTimeout(listenTimer);
@@ -1251,6 +1327,390 @@ test("启动竞态：dispose 之后后台复查不再进行", async () => {
     await sleep(250);
     assert.equal(h.alma.gets, afterDispose, "dispose 之后不再复查");
     assert.equal(h.statusItems[0].disposed, true);
+  } finally {
+    await h.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v2：易听成写法字段、候选词提取与面板候选区（AC12–AC17）
+// ---------------------------------------------------------------------------
+
+function candidateEntry(overrides: Record<string, unknown> = {}) {
+  return {
+    name: "核信接口",
+    note: "内部接口名",
+    heard: ["和信接口"],
+    count: 1,
+    firstSeen: "2026-12-27T07:30:00.000Z",
+    lastSeen: "2026-12-27T07:30:00.000Z",
+    ...overrides,
+  };
+}
+
+test("编排：面板编辑 heard 与 note，非法项与跨词条冲突整次拒绝（AC12）", async () => {
+  const h = await setup();
+  try {
+    const panel = h.panels[0];
+    await panel.emit({ type: "ready" });
+    const initial = panel.posted.find((item: any) => item.type === "state");
+    assert.deepEqual(initial.settings, { suggestEnabled: true, heardFixEnabled: true }, "两个开关默认开");
+    assert.equal(initial.candidates.total, 0);
+    assert.deepEqual(initial.candidates.entries, []);
+
+    await panel.emit({ type: "add", term: "核信接口", heard: ["和信接口", "何信接口"], weight: 4 });
+    let entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.deepEqual(entries[0].heard, ["和信接口", "何信接口"]);
+
+    // 面板把 heard 改成一项后文件里变成一项
+    await panel.emit({ type: "update", term: "核信接口", heard: ["和信接口"] });
+    entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.deepEqual(entries[0].heard, ["和信接口"]);
+
+    // 超过 8 项整次被拒绝，文件不变
+    const nine = Array.from({ length: 9 }, (_, index) => `错写${index}`);
+    await panel.emit({ type: "update", term: "核信接口", heard: nine });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.ok === false && item.text.includes("8")));
+    // 某一项没通过校验同样整次拒绝
+    await panel.emit({ type: "update", term: "核信接口", heard: ["超长超长超长超长超长超长超长超长的写法"] });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.ok === false && item.text.includes("易听成写法")));
+    await panel.emit({ type: "update", term: "核信接口", heard: "不是数组" });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.ok === false && item.text.includes("字符串数组")));
+    entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.deepEqual(entries[0].heard, ["和信接口"], "被拒绝的提交不写盘");
+
+    // 写法与别的词条术语相同：整次拒绝
+    await panel.emit({ type: "add", term: "Alma" });
+    await panel.emit({ type: "update", term: "核信接口", heard: ["Alma"] });
+    assert.ok(
+      panel.posted.some(
+        (item: any) => item.type === "feedback" && item.ok === false && item.text.includes("与词条「Alma」的术语相同"),
+      ),
+    );
+    // 写法被两个术语同时声明：整次拒绝
+    await panel.emit({ type: "add", term: "河信接口", heard: ["和信接口"] });
+    assert.ok(
+      panel.posted.some((item: any) => item.type === "feedback" && item.ok === false && item.text.includes("已被词条")),
+    );
+
+    // 说明通过 update 写入并出现在面板状态里
+    await panel.emit({ type: "update", term: "核信接口", note: "内部接口名" });
+    entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.equal(entries[0].note, "内部接口名");
+    const state = panel.posted.filter((item: any) => item.type === "state").pop();
+    const row = state.glossary.entries.find((item: any) => item.term === "核信接口");
+    assert.deepEqual(row.heard, ["和信接口"]);
+    assert.equal(row.note, "内部接口名");
+    assert.deepEqual(
+      state.glossary.entries.find((item: any) => item.term === "Alma").heard,
+      [],
+      "没有 heard 的词条在面板状态里是空数组，面板不显示这一行",
+    );
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：转写后异步提取候选，写候选文件、写一行 suggest 日志并推给面板（AC14）", async () => {
+  const h = await setup();
+  try {
+    await h.enable();
+    h.upstream.suggestText = JSON.stringify([
+      { name: "核信接口", note: "内部接口名", heard: ["和信接口"] },
+      { name: "洛柯", note: "", heard: [] },
+    ]);
+    const response = await h.transcribe();
+    assert.equal(response.status, 200);
+    const log = await h.waitForSuggestLog();
+    assert.equal(log.event, "suggest");
+    assert.equal(log.model, SUGGEST_MODEL);
+    assert.equal(log.candidates, 2);
+    assert.equal(log.merged, 2);
+    assert.equal(log.errorCode, null);
+    assert.equal(log.upstream, "stub");
+    assert.equal(typeof log.inputTokens, "number");
+    assert.equal(log.outputTokens, 30);
+    assert.ok(!JSON.stringify(log).includes("和信接口"), "日志不记候选与转写文本");
+    assert.ok(!JSON.stringify(log).includes("核信接口"));
+    assert.equal(h.statusItems[0].text, "术语库增强", "候选提取不改状态栏");
+
+    // 上行的请求体：文本模型、result_format、转写文本与启用术语
+    const call = h.upstream.suggestCalls[0];
+    assert.ok(call.path.includes("text-generation"));
+    assert.equal(call.body.model, SUGGEST_MODEL);
+    assert.equal(call.body.parameters.result_format, "message");
+    assert.ok(String(call.body.input.messages[1].content).includes("桩文本"));
+
+    // 候选文件只存六个字段，不存转写原文
+    const raw = JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8"));
+    assert.equal(raw.version, 1);
+    assert.deepEqual(
+      raw.entries.map((item: any) => item.name),
+      ["核信接口", "洛柯"],
+    );
+    assert.deepEqual(Object.keys(raw.entries[0]).sort(), ["count", "firstSeen", "heard", "lastSeen", "name", "note"]);
+
+    // 面板能拿到候选：名字、可能识别成、说明、出现次数
+    const panel = h.panels[0];
+    await panel.emit({ type: "ready" });
+    const state = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.equal(state.candidates.total, 2);
+    const first = state.candidates.entries[0];
+    assert.equal(first.name, "核信接口");
+    assert.equal(first.note, "内部接口名");
+    assert.deepEqual(first.heard, ["和信接口"]);
+    assert.equal(first.count, 1);
+    assert.ok(!Number.isNaN(Date.parse(first.lastSeen)), "带最近出现时间");
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：候选加入词库带上 heard 与 note，加入后从候选移除，下次转写 vocabulary 含该术语（AC14）", async () => {
+  const h = await setup();
+  try {
+    writeCandidatesAtomic(
+      [candidateEntry({ count: 2 }), candidateEntry({ name: "Alma", note: "", heard: [], count: 1 })],
+      h.candidatesFile,
+    );
+    const panel = h.panels[0];
+    await panel.emit({ type: "candidateAdd", names: ["核信接口"] });
+
+    const entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.deepEqual(entries, [
+      { term: "核信接口", weight: 4, superHot: false, enabled: true, heard: ["和信接口"], note: "内部接口名" },
+    ]);
+    const feedback = panel.posted.filter((item: any) => item.type === "feedback").pop();
+    assert.equal(feedback.ok, true);
+    assert.ok(feedback.text.includes("已加入 1 条词条"));
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8")).entries.map((item: any) => item.name),
+      ["Alma"],
+      "加入后该候选从候选文件移除",
+    );
+
+    // 下一次转写请求的 vocabulary 含该术语
+    await h.enable();
+    await h.transcribe();
+    const primary = h.upstream.calls.filter((call: any) => call.model === MODEL_PRIMARY).pop();
+    assert.deepEqual(primary.body.parameters.vocabulary, { 核信接口: 4 });
+
+    // 已有同名术语再次加入：只补 heard 与空 note，不动权重与开关
+    writeCandidatesAtomic([candidateEntry({ heard: ["和信接口", "何信接口"] })], h.candidatesFile);
+    await panel.emit({ type: "candidateAdd", names: ["核信接口"] });
+    const merged = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries[0];
+    assert.deepEqual(merged.heard, ["和信接口", "何信接口"]);
+    assert.equal(merged.weight, 4);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：候选的写法与任一词条术语相同时整次拒绝，词库与候选都不动", async () => {
+  const h = await setup();
+  try {
+    fs.writeFileSync(
+      h.glossaryFile,
+      JSON.stringify({ version: 1, entries: [{ term: "Alma", weight: 4, superHot: false, enabled: true }] }),
+      "utf-8",
+    );
+    writeCandidatesAtomic([candidateEntry({ heard: ["Alma"] })], h.candidatesFile);
+    const panel = h.panels[0];
+    await panel.emit({ type: "candidateAdd", names: ["核信接口"] });
+
+    const feedback = panel.posted.filter((item: any) => item.type === "feedback").pop();
+    assert.equal(feedback.ok, false);
+    assert.ok(feedback.text.includes("加入失败"));
+    assert.ok(feedback.text.includes("与词条「Alma」的术语相同"));
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries.map((item: any) => item.term),
+      ["Alma"],
+      "拒绝后不做部分写入",
+    );
+    assert.equal(JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8")).entries.length, 1);
+
+    await panel.emit({ type: "candidateAdd", names: [] });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("请先勾选")));
+    await panel.emit({ type: "candidateAdd", names: ["不存在的候选"] });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("已不在候选列表")));
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：忽略候选后它从候选区消失、写进忽略名单，之后的提取也不再推荐（AC14/AC17）", async () => {
+  const h = await setup();
+  try {
+    writeCandidatesAtomic(
+      [candidateEntry(), candidateEntry({ name: "Alma", note: "", heard: [] })],
+      h.candidatesFile,
+    );
+    const panel = h.panels[0];
+    await panel.emit({ type: "candidateDismiss", names: ["核信接口"] });
+    assert.deepEqual(JSON.parse(fs.readFileSync(h.dismissedFile, "utf-8")), { version: 1, names: ["核信接口"] });
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8")).entries.map((item: any) => item.name),
+      ["Alma"],
+    );
+    const feedback = panel.posted.filter((item: any) => item.type === "feedback").pop();
+    assert.equal(feedback.ok, true);
+
+    // 之后的提取即使模型又提了这个名字，也不会再进候选文件
+    await h.enable();
+    h.upstream.suggestText = JSON.stringify([{ name: "核信接口", note: "", heard: ["和信接口"] }]);
+    await h.transcribe();
+    const log = await h.waitForSuggestLog();
+    assert.equal(log.candidates, 0, "已忽略的名字被校验丢弃");
+    assert.equal(log.errorCode, "empty");
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8")).entries.map((item: any) => item.name),
+      ["Alma"],
+    );
+
+    await panel.emit({ type: "candidateDismiss", names: [] });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("请先勾选")));
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：候选提取失败（500 / 非法 JSON / 超时）不影响转写返回与状态栏，只多一行 event=suggest（AC16）", async () => {
+  const h = await setup({ deps: { suggestTimeoutMs: 250 } });
+  try {
+    await h.enable();
+    // 1. HTTP 500
+    h.upstream.suggestStatus = 500;
+    let response = await h.transcribe();
+    assert.equal(response.status, 200);
+    let log = await h.waitForSuggestLog(1);
+    assert.equal(log.errorCode, "500");
+    assert.equal(log.candidates, 0);
+    assert.equal(log.merged, 0);
+    assert.equal(h.statusItems[0].text, "术语库增强");
+    assert.equal(h.notifications.filter((item) => item.type !== "success").length, 0, "失败不弹通知");
+
+    // 2. 非法 JSON
+    h.upstream.suggestStatus = 200;
+    h.upstream.suggestText = "好的，这里是结果：{ 不是 JSON";
+    response = await h.transcribe();
+    assert.equal(response.status, 200);
+    log = await h.waitForSuggestLog(2);
+    assert.equal(log.errorCode, "bad_json");
+    assert.equal(fs.existsSync(h.candidatesFile), false, "解析失败不写候选文件");
+
+    // 3. 超时：响应照样 200
+    h.upstream.suggestHang = true;
+    const started = Date.now();
+    response = await h.transcribe();
+    assert.equal(response.status, 200);
+    assert.ok(Date.now() - started < 2000, "转写不等候选提取");
+    log = await h.waitForSuggestLog(3, 4000);
+    assert.equal(log.errorCode, "timeout");
+    assert.equal(h.statusItems[0].text, "术语库增强");
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：关掉「转写后自动推荐候选词」后不再发文本给模型，开关持久化在插件私有设置（AC16）", async () => {
+  const h = await setup();
+  try {
+    await h.enable();
+    const panel = h.panels[0];
+    await panel.emit({ type: "setSuggestEnabled", enabled: false });
+    assert.equal(h.store.get("suggestEnabled"), false);
+    assert.ok(
+      panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("已关闭转写后自动推荐候选词")),
+    );
+
+    h.upstream.suggestText = JSON.stringify([{ name: "核信接口", heard: [] }]);
+    const response = await h.transcribe();
+    assert.equal(response.status, 200);
+    await sleep(120);
+    assert.equal(h.upstream.suggestCalls.length, 0, "关掉后桩收不到文本生成请求");
+    assert.equal(fs.existsSync(h.candidatesFile), false);
+    assert.equal(h.suggestLogLines().length, 0, "关掉后不写 suggest 日志");
+
+    // 开关必须是布尔值
+    await panel.emit({ type: "setSuggestEnabled", enabled: "no" });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("布尔")));
+
+    // 重新打开后恢复提取
+    await panel.emit({ type: "setSuggestEnabled", enabled: true });
+    assert.equal(h.store.get("suggestEnabled"), true);
+    await h.transcribe();
+    const log = await h.waitForSuggestLog(1);
+    assert.equal(log.candidates, 1);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：易听成写法纠正开关持久化，关掉后转写文本不被替换（AC13）", async () => {
+  const h = await setup();
+  try {
+    await h.enable();
+    fs.writeFileSync(
+      h.glossaryFile,
+      JSON.stringify({
+        version: 1,
+        entries: [{ term: "核信接口", weight: 4, superHot: false, enabled: true, heard: ["和信接口"] }],
+      }),
+      "utf-8",
+    );
+    h.upstream.text = "把和信接口的配置核对一下";
+    h.upstream.suggestText = "[]";
+
+    let response = await h.transcribe();
+    assert.equal(response.json.text, "把核信接口的配置核对一下", "默认开：替换生效");
+
+    const panel = h.panels[0];
+    await panel.emit({ type: "setHeardFixEnabled", enabled: false });
+    assert.equal(h.store.get("heardFixEnabled"), false);
+    response = await h.transcribe();
+    assert.equal(response.json.text, "把和信接口的配置核对一下", "关掉后文本原样返回");
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("已关闭用易听成写法纠正")));
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：候选隐私——候选文件、日志与 logger 里没有转写原文特征词与密钥（AC15）", async () => {
+  const h = await setup();
+  try {
+    await h.enable();
+    h.upstream.text = "机密原文特征词甲乙丙";
+    h.upstream.suggestText = JSON.stringify([{ name: "核信接口", note: "内部接口名", heard: ["和信接口"] }]);
+    await h.transcribe();
+    await h.waitForSuggestLog();
+
+    const candidatesRaw = fs.readFileSync(h.candidatesFile, "utf-8");
+    const logRaw = fs.readFileSync(h.logFile, "utf-8");
+    const loggerText = h.logs.join("\n");
+    for (const raw of [candidatesRaw, logRaw, loggerText]) {
+      assert.ok(!raw.includes("机密原文特征词"), "转写原文不落盘、不进日志");
+      assert.ok(!raw.includes(TEST_DASH_KEY), "密钥不进候选文件与日志");
+    }
+    assert.ok(!candidatesRaw.includes('"text"'), "候选文件没有整句原文字段");
+    // 候选自身的字段是允许落盘的
+    assert.ok(candidatesRaw.includes("核信接口"));
+    assert.ok(candidatesRaw.includes("和信接口"));
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：dispose 中止在途的候选提取，不被 8 秒超时拖住", async () => {
+  const h = await setup({ deps: { suggestTimeoutMs: 8000 } });
+  try {
+    await h.enable();
+    h.upstream.suggestHang = true;
+    await h.transcribe();
+    await waitFor(() => h.upstream.suggestCalls.length === 1, 2000, "候选提取请求");
+    const started = Date.now();
+    await h.dispose();
+    assert.ok(Date.now() - started < 2000, "dispose 不等候选提取超时");
+    await waitFor(() => h.upstream.suggestAborted >= 1, 2000, "在途提取被中止");
   } finally {
     await h.teardown();
   }

@@ -132,7 +132,14 @@ type Environment = Awaited<ReturnType<typeof setup>>;
 async function setup(
   handler: (call: StubCall) => StubReply,
   entries: GlossaryEntry[] | null,
-  options: { corruptGlossary?: boolean; apiKey?: string | null; serverOptions?: Record<string, unknown> } = {},
+  options: {
+    corruptGlossary?: boolean;
+    apiKey?: string | null;
+    serverOptions?: Record<string, unknown>;
+    /** 「用易听成写法纠正转写文本」开关，默认开。 */
+    heardFixEnabled?: boolean;
+    onTranscribed?: (info: { text: string; tier: string; language: string }) => void;
+  } = {},
 ) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vg-pipeline-test-"));
   const glossaryFile = path.join(dir, "glossary.json");
@@ -146,13 +153,15 @@ async function setup(
   state.featureEnabled = true;
   state.logPath = logFile;
   const apiKey = options.apiKey === undefined ? TEST_API_KEY : options.apiKey;
+  const heardFixEnabled = options.heardFixEnabled !== false;
   const server = createTranscriptionServer({
     state,
-    runtime: () => ({ localToken: TEST_TOKEN, apiKey, upstreamUrl: stub.url, upstreamLabel: "stub" }),
+    runtime: () => ({ localToken: TEST_TOKEN, apiKey, upstreamUrl: stub.url, upstreamLabel: "stub", heardFixEnabled }),
     glossaryFile,
     logFile,
     port,
     host: "127.0.0.1",
+    ...(options.onTranscribed ? { onTranscribed: options.onTranscribed } : {}),
     ...(options.serverOptions ?? {}),
   });
   const started = await server.start();
@@ -798,6 +807,133 @@ test("流水线：stop({budgetMs}) 在预算内返回，即使有在途请求挂
     assert.ok(elapsed < 1500, `stop 应在预算内返回，实际 ${elapsed} 毫秒`);
     assert.equal(env.server.isListening(), false);
     await inflight;
+  } finally {
+    await env.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v2：易听成写法纠正与响应后的 onTranscribed 接缝
+// ---------------------------------------------------------------------------
+
+const HEARD_ENTRIES: GlossaryEntry[] = [
+  { term: "核信接口", weight: 4, superHot: false, enabled: true, heard: ["和信接口"], note: "内部接口名" },
+  { term: "Magpie", weight: 4, superHot: false, enabled: true, heard: ["make pie"] },
+  { term: "停用词", weight: 4, superHot: false, enabled: false, heard: ["停用错写"] },
+];
+
+test("流水线：响应文本经过易听成写法纠正，日志多一个 fixed 字段且不含文本（AC13）", async () => {
+  const env = await setup(
+    () => primaryOk("把和信接口和 make pie 的配置核对一下，停用错写保持原样"),
+    HEARD_ENTRIES,
+  );
+  try {
+    const response = await env.transcribe();
+    assert.equal(response.status, 200);
+    assert.equal(response.json.text, "把核信接口和 Magpie 的配置核对一下，停用错写保持原样");
+    const log = env.transcribeLog();
+    assert.equal(log.fixed, 2, "日志只多一个替换次数");
+    assert.equal(log.tier, "enhanced");
+    // 日志里不出现转写文本与词条内容
+    const raw = fs.readFileSync(env.logFile, "utf-8");
+    assert.ok(!raw.includes("和信接口"));
+    assert.ok(!raw.includes("核信接口"));
+    assert.ok(!raw.includes("停用错写"));
+    assert.ok(!raw.includes("核对一下"));
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：降级链路的文本同样经过纠正", async () => {
+  const env = await setup((call) => (call.model === MODEL_FALLBACK ? fallbackOk("和信接口没配好") : { status: 500, body: {} }), HEARD_ENTRIES);
+  try {
+    const response = await env.transcribe();
+    assert.equal(response.status, 200);
+    assert.equal(response.json.text, "核信接口没配好");
+    const log = env.transcribeLog();
+    assert.equal(log.tier, "fallback");
+    assert.equal(log.fixed, 1);
+    assert.equal(log.hotwords, 0);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：关掉易听成写法纠正后同一请求不替换，fixed 记 0（AC13）", async () => {
+  const env = await setup(() => primaryOk("把和信接口的配置核对一下"), HEARD_ENTRIES, { heardFixEnabled: false });
+  try {
+    const response = await env.transcribe();
+    assert.equal(response.status, 200);
+    assert.equal(response.json.text, "把和信接口的配置核对一下", "开关关闭时文本原样返回");
+    assert.equal(env.transcribeLog().fixed, 0);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：写法与任一词条术语相同或被两个术语声明时，同一请求里不替换（AC13）", async () => {
+  const entries: GlossaryEntry[] = [
+    { term: "甲", weight: 4, superHot: false, enabled: true, heard: ["乙"] },
+    { term: "乙", weight: 4, superHot: false, enabled: true, heard: [] },
+    { term: "核信接口", weight: 4, superHot: false, enabled: true, heard: ["和信接口"] },
+    { term: "河信接口", weight: 4, superHot: false, enabled: true, heard: ["和信接口"] },
+  ];
+  const env = await setup(() => primaryOk("乙和和信接口"), entries);
+  try {
+    const response = await env.transcribe();
+    assert.equal(response.status, 200);
+    assert.equal(response.json.text, "乙和和信接口");
+    assert.equal(env.transcribeLog().fixed, 0);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：术语库损坏时不做纠正也不报错，仍返回 200", async () => {
+  const env = await setup(() => primaryOk("和信接口"), null, { corruptGlossary: true });
+  try {
+    const response = await env.transcribe();
+    assert.equal(response.status, 200);
+    assert.equal(response.json.text, "和信接口");
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：onTranscribed 在响应写出之后触发并拿到纠正后的文本，回调抛错不影响响应（AC14 接缝）", async () => {
+  const seen: Array<{ text: string; tier: string; language: string }> = [];
+  const env = await setup(() => primaryOk("把和信接口补上"), HEARD_ENTRIES, {
+    onTranscribed: (info) => {
+      seen.push(info);
+      throw new Error("回调故意抛错");
+    },
+  });
+  try {
+    const response = await env.transcribe();
+    assert.equal(response.status, 200);
+    assert.equal(response.json.text, "把核信接口补上");
+    await waitFor(() => seen.length === 1, 2000, "onTranscribed 触发");
+    assert.deepEqual(seen[0], { text: "把核信接口补上", tier: "enhanced", language: "zh" });
+    await sleep(30);
+    assert.equal(seen.length, 1, "只触发一次");
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：转写失败不触发 onTranscribed", async () => {
+  let calls = 0;
+  const env = await setup(() => ({ status: 500, body: { error: { message: "boom" } } }), HEARD_ENTRIES, {
+    onTranscribed: () => {
+      calls += 1;
+    },
+  });
+  try {
+    const response = await env.transcribe();
+    assert.equal(response.status, 502);
+    await sleep(40);
+    assert.equal(calls, 0);
   } finally {
     await env.teardown();
   }

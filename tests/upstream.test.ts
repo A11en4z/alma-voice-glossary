@@ -20,26 +20,43 @@ import {
   summarizeHttpError,
   wavAudioMs,
 } from "../plugin/upstream.ts";
-import { MODEL_FALLBACK, MODEL_PRIMARY, UPSTREAM_URL } from "../plugin/constants.ts";
+import {
+  MODEL_FALLBACK,
+  MODEL_PRIMARY,
+  SUGGEST_PATH,
+  SUGGEST_URL,
+  UPSTREAM_PATH,
+  UPSTREAM_URL,
+} from "../plugin/constants.ts";
 
 // ---------------------------------------------------------------------------
 // 端点覆盖与 baseUrl 拼接
 // ---------------------------------------------------------------------------
 
 test("resolveUpstreamEndpoint：未设置时用百炼北京端点，回环桩覆盖生效，其他值被忽略", () => {
-  assert.deepEqual(resolveUpstreamEndpoint({}), { url: UPSTREAM_URL, label: "dashscope", ignoredReason: null });
+  assert.deepEqual(resolveUpstreamEndpoint({}), {
+    url: UPSTREAM_URL,
+    suggestUrl: SUGGEST_URL,
+    label: "dashscope",
+    ignoredReason: null,
+  });
 
+  // 覆盖生效时两条链路都把各自的标准路径接到裸 origin 后面，桩服务按路径与 model 区分
   const stub = resolveUpstreamEndpoint({ ALMA_VOICE_GLOSSARY_UPSTREAM: "http://127.0.0.1:23999" });
-  assert.equal(stub.url, "http://127.0.0.1:23999");
+  assert.equal(stub.url, `http://127.0.0.1:23999${UPSTREAM_PATH}`);
+  assert.equal(stub.suggestUrl, `http://127.0.0.1:23999${SUGGEST_PATH}`);
   assert.equal(stub.label, "stub");
   assert.equal(stub.ignoredReason, null);
 
   const localhost = resolveUpstreamEndpoint({ ALMA_VOICE_GLOSSARY_UPSTREAM: "http://localhost:23999" });
   assert.equal(localhost.label, "stub");
+  assert.equal(localhost.url, `http://localhost:23999${UPSTREAM_PATH}`);
+  assert.equal(localhost.suggestUrl, `http://localhost:23999${SUGGEST_PATH}`);
 
   for (const bad of ["https://example.com", "http://example.invalid:23999", "http://127.0.0.1:23999/path", "not a url"]) {
     const result = resolveUpstreamEndpoint({ ALMA_VOICE_GLOSSARY_UPSTREAM: bad });
     assert.equal(result.url, UPSTREAM_URL, `${bad} 应被忽略`);
+    assert.equal(result.suggestUrl, SUGGEST_URL);
     assert.equal(result.label, "dashscope");
     assert.ok(result.ignoredReason, "被忽略时带上说明");
   }
@@ -48,6 +65,7 @@ test("resolveUpstreamEndpoint：未设置时用百炼北京端点，回环桩覆
   for (const empty of ["", "   "]) {
     const result = resolveUpstreamEndpoint({ ALMA_VOICE_GLOSSARY_UPSTREAM: empty });
     assert.equal(result.url, UPSTREAM_URL);
+    assert.equal(result.suggestUrl, SUGGEST_URL);
     assert.equal(result.label, "dashscope");
     assert.ok(result.ignoredReason, `空值 ${JSON.stringify(empty)} 也要给说明`);
   }

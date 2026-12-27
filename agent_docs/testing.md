@@ -10,7 +10,7 @@
 
 ## Commands
 
-- All tests: `node --test tests/`（当前 7 个测试文件 125 项；Node 24 类型擦除直接导入 `plugin/` 的模块，不依赖 Alma、不联网、不计费、不占用 23901、不碰 `~/.config/alma/voice-glossary`；`tests/index.js` 让目录参数在 Node 24 上也能跑）
+- All tests: `node --test tests/`（当前 10 个测试文件 187 项；Node 24 类型擦除直接导入 `plugin/` 的模块，不依赖 Alma、不联网、不计费、不占用 23901、不碰 `~/.config/alma/voice-glossary`；`tests/index.js` 让目录参数在 Node 24 上也能跑）
 - Single test: `node --test tests/glossary.test.ts`（换成其它文件同理）
 - Typecheck: 无单独脚本，TS 由 Alma 内置 Bun 编译校验（加载插件时 `bun build --target node --format esm`）
 - Lint/format: 无单独脚本，仓库没有 eslint / prettier 配置
@@ -22,7 +22,7 @@
 - 实测 3 结果汇总: `node spikes/spike3/analyze.mjs`、`node spikes/spike3/cost.mjs`（只读本机 `%TEMP%\vg-spike3\`，不联网）
 - 实测 3 探针: `node spikes/spike3/probe.mjs <plan>`（付费，单轮累计上限 25 次，需老板同意）
 
-单测分工：`tests/glossary.test.ts`（词条校验、判重、截断顺序、`vocabulary`、原子写、损坏备份、导入导出、写盘保留外部违规词条）、`tests/upstream.test.ts`（请求体、响应文本提取、语言与 usage、WAV 头与 `audioMs`、脱敏摘要、baseUrl 拼接、端点覆盖）、`tests/state.test.ts`（状态栏四态、日志写入与轮转）、`tests/server.test.ts`（multipart 解析、Bearer、并发信号量）、`tests/settings-bridge.test.ts`（快照与恢复补丁、脏指向、回读校验、密钥读取）、`tests/server-pipeline.test.ts`（回环桩上游跑通主链路、降级、400/401/403/429/500、413、503 busy、504 超时、连接断开中止上游、安全检查、空词库与术语库损坏、`start → stop → start` 回归）、`tests/main.test.ts`（假 context 加回环假 `/api/settings` 与上游桩，覆盖启用/停用/激活/「停用后再启用」/dispose 预算/面板消息/导入导出/回滚，以及**启动竞态**：Alma 的 HTTP API 晚就绪时 `activate` 的有界重试与后台复查，含「一直读不到 → 错误状态、不监听端口、复查耗尽后不再请求」与「dispose 后不再复查」）。`tests/index.js` 只是让目录参数在 Node 24 上能跑。
+单测分工：`tests/glossary.test.ts`（词条校验、判重、截断顺序、`vocabulary`、原子写、损坏备份、导入导出、写盘保留外部违规词条、v2 的 `heard`/`note` 校验与规范化、`checkHeardSubmission` 跨词条冲突）、`tests/upstream.test.ts`（请求体、响应文本提取、语言与 usage、WAV 头与 `audioMs`、脱敏摘要、baseUrl 拼接、端点覆盖，含覆盖时两条链路各自的标准路径）、`tests/state.test.ts`（状态栏四态、日志写入与轮转、`event=suggest` 日志行与脱敏）、`tests/server.test.ts`（multipart 解析、Bearer、并发信号量）、`tests/settings-bridge.test.ts`（快照与恢复补丁、脏指向、回读校验、密钥读取）、`tests/server-pipeline.test.ts`（回环桩上游跑通主链路、降级、400/401/403/429/500、413、503 busy、504 超时、连接断开中止上游、安全检查、空词库与术语库损坏、`start → stop → start` 回归、v2 的易听成写法纠正与 `fixed` 日志字段、`onTranscribed` 在响应写出后触发且抛错不影响响应）、`tests/heard-fix.test.ts`（中文子串、ASCII 整词边界与大小写不敏感、最长优先、一次扫描不二次替换、停用词条不参与、与术语同名与歧义剔除、开关关闭）、`tests/candidates.test.ts`（候选合并去重与计数、忽略名单、200 条上限与淘汰、损坏改名备份、加入词库的合并规则）、`tests/suggest.test.ts`（输入选择、请求体与提示词、响应解析与校验、5 条截断、并发跳过、超时与 abort、失败分类）、`tests/main.test.ts`（假 context 加回环假 `/api/settings` 与上游桩，覆盖启用/停用/激活/「停用后再启用」/dispose 预算/面板消息/导入导出/回滚，**启动竞态**：Alma 的 HTTP API 晚就绪时 `activate` 的有界重试与后台复查，含「一直读不到 → 错误状态、不监听端口、复查耗尽后不再请求」与「dispose 后不再复查」，以及 v2 的候选提取端到端、面板候选区加入/忽略、两个开关持久化、`heard` 行内编辑与跨词条拒绝、候选失败静默、dispose 中止在途提取、候选隐私与日志字段）。`tests/index.js` 只是让目录参数在 Node 24 上能跑。
 
 ## What To Test
 
@@ -34,7 +34,7 @@
 | Auth, billing, migrations, deployment | 人工审阅加定向测试（Bearer 校验、Origin 拒绝、设置快照与恢复） |
 | AI/tool behavior | 固定测试音频 T1 的命中率与降级行为，加数据边界检查 |
 
-验收判据以 `docs/PRD-AlmaVoiceGlossary-MVP.md` 的 11 条 MVP 验收标准加 v2 增量的 AC12–AC17 为准。固定测试音频是 `spikes/spike3/T1.wav`（9.075 秒，16 kHz 单声道 16 bit，朗读「帮我核对一下 Magpie 和 Alma 的配置，再通知祺元、洛柯和璇枢明天上午十点开会。」）。桩上游通过环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM` 指向回环地址，按请求体的 `model` 字段区分两条链路。
+验收判据以 `docs/PRD-AlmaVoiceGlossary-MVP.md` 的 11 条 MVP 验收标准加 v2 增量的 AC12–AC17 为准。固定测试音频是 `spikes/spike3/T1.wav`（9.075 秒，16 kHz 单声道 16 bit，朗读「帮我核对一下 Magpie 和 Alma 的配置，再通知祺元、洛柯和璇枢明天上午十点开会。」）。桩上游通过环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM` 指向回环裸 origin（不能带路径），插件自己把两条链路的标准路径接在后面，桩按请求路径与请求体的 `model` 字段区分。
 
 ## AI Checks
 

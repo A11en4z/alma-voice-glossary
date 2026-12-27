@@ -50,23 +50,43 @@ export const WEIGHT_MIN = 1;
 export const WEIGHT_MAX = 5;
 export const DEFAULT_WEIGHT = 4;
 
+// v2：易听成写法与候选词
+export const HEARD_MAX_PER_TERM = 8;
+export const NOTE_MAX_CHARS = 60;
+
 export const LOG_MAX_BYTES = 5 * 1024 * 1024;
 export const PANEL_MAX_ENTRIES = 500;
 
 export const GLOSSARY_DIR = path.join(os.homedir(), ".config", "alma", "voice-glossary");
 export const DATA_DIR = GLOSSARY_DIR;
 export const GLOSSARY_FILE = path.join(GLOSSARY_DIR, "glossary.json");
+export const CANDIDATES_FILE = path.join(GLOSSARY_DIR, "candidates.json");
+export const DISMISSED_FILE = path.join(GLOSSARY_DIR, "glossary-dismissed.json");
 export const EXPORTS_DIR = path.join(GLOSSARY_DIR, "exports");
 export const LOGS_DIR = path.join(GLOSSARY_DIR, "logs");
 export const LOG_FILE = path.join(LOGS_DIR, "voice-glossary.log");
 
-export const UPSTREAM_URL =
-  "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation";
+const DASHSCOPE_HOST = "https://dashscope.aliyuncs.com";
+/** 识别端点与文本生成端点的路径；桩上游按路径区分两条链路，覆盖时把路径接到裸 origin 后面。 */
+export const UPSTREAM_PATH = "/api/v1/services/aigc/multimodal-generation/generation";
+export const SUGGEST_PATH = "/api/v1/services/aigc/text-generation/generation";
+export const UPSTREAM_URL = `${DASHSCOPE_HOST}${UPSTREAM_PATH}`;
+export const SUGGEST_URL = `${DASHSCOPE_HOST}${SUGGEST_PATH}`;
 export const UPSTREAM_TEST_ENV = "ALMA_VOICE_GLOSSARY_UPSTREAM";
 export const UPSTREAM_TEST_PATTERN = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/;
 
 export const MODEL_PRIMARY = "qwen-audio-3.1-asr-flash";
 export const MODEL_FALLBACK = "qwen3-asr-flash";
+
+// 候选词提取（百炼文本生成端点，与识别端点同账号、同密钥、同 region）
+// 2026-12-27 实测：qwen-turbo 在该账号返回 404 Model not exist；qwen-flash（0.70 秒）与 qwen-plus（1.45 秒）可用。
+export const SUGGEST_MODEL = "qwen-flash";
+export const SUGGEST_TIMEOUT_MS = 8000;
+export const SUGGEST_TEXT_MAX_CHARS = 2000;
+export const SUGGEST_TERMS_MAX = 200;
+export const SUGGEST_TERM_NOTE_MAX_CHARS = 30;
+export const SUGGEST_MAX_PER_RUN = 5;
+export const CANDIDATES_MAX = 200;
 
 export const STATUS_BAR_ID = "voice-glossary-status";
 export const PANEL_ID = "glossary";
@@ -93,3 +113,5 @@ export const STATUS_TEXT_UNSUPPORTED_AUDIO = "不支持的音频格式";
 export const SETTING_FEATURE_ENABLED = "featureEnabled";
 export const SETTING_SNAPSHOT = "settingsSnapshot";
 export const SETTING_LOCAL_TOKEN = "localToken";
+export const SETTING_SUGGEST_ENABLED = "suggestEnabled";
+export const SETTING_HEARD_FIX_ENABLED = "heardFixEnabled";

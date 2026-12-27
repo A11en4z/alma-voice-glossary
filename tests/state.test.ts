@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { appendLogLine, redactSummary, StatusState } from "../plugin/state.ts";
+import { appendLogLine, redactSummary, suggestLogRecord, StatusState } from "../plugin/state.ts";
 
 // ---------------------------------------------------------------------------
 // 错误摘要脱敏
@@ -153,4 +153,48 @@ test("appendLogLine：目录不存在时自动创建，写入失败只返回 fal
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("suggestLogRecord：固定 event=suggest 字段并脱敏 errorSummary，不含文本", () => {
+  // 哨兵在运行时拼出来，避免仓库里出现看起来像真密钥的字面量
+  const sentinel = ["sk", "sentinel", "voice", "glossary", "unit", "test"].join("-");
+  const record = suggestLogRecord(new Date("2026-12-27T07:30:00.000Z"), {
+    model: "qwen-flash",
+    upstreamMs: 420,
+    inputTokens: 120,
+    outputTokens: 30,
+    candidates: 2,
+    merged: 2,
+    errorCode: null,
+    errorSummary: null,
+    upstream: "dashscope",
+  });
+  assert.deepEqual(record, {
+    ts: "2026-12-27T07:30:00.000Z",
+    event: "suggest",
+    model: "qwen-flash",
+    upstreamMs: 420,
+    inputTokens: 120,
+    outputTokens: 30,
+    candidates: 2,
+    merged: 2,
+    errorCode: null,
+    errorSummary: null,
+    upstream: "dashscope",
+  });
+
+  const failed = suggestLogRecord(new Date("2026-12-27T07:30:00.000Z"), {
+    model: "qwen-flash",
+    upstreamMs: 30,
+    inputTokens: null,
+    outputTokens: null,
+    candidates: 0,
+    merged: 0,
+    errorCode: "500",
+    errorSummary: `HTTP 500 boom ${sentinel} Bearer abc.def`,
+    upstream: "stub",
+  });
+  assert.equal(failed.errorCode, "500");
+  assert.ok(!String(failed.errorSummary).includes(sentinel), "错误摘要要脱敏");
+  assert.ok(!String(failed.errorSummary).includes("Bearer"));
 });

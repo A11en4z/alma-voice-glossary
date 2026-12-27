@@ -156,15 +156,30 @@
   .list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; max-height: 45vh; overflow: auto; }
   .entry {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 4px 6px;
+    flex-direction: column;
+    gap: 4px;
+    padding: 5px 8px;
     border: 1px solid var(--alma-border, #2e2e2e);
     border-radius: 6px;
   }
   .entry:hover { border-color: var(--alma-muted-foreground, #6b6b6b); }
+  .entry .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .entry .term { flex: 1 1 auto; min-width: 60px; overflow-wrap: anywhere; }
   .entry.disabled .term { opacity: .5; text-decoration: line-through; }
+  .entry .heard-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--alma-muted-foreground, #9a9a9a);
+  }
+  .entry .heard-line input {
+    flex: 1 1 160px;
+    min-width: 0;
+    font-size: 12px;
+    padding: 3px 6px;
+  }
   footer { margin-top: 12px; }
   code { font-family: Consolas, "Courier New", monospace; font-size: 12px; overflow-wrap: anywhere; color: var(--alma-foreground, #e6e6e6); }
 </style>
@@ -180,6 +195,10 @@
       <button id="disable">停用增强</button>
       <button id="refresh">刷新</button>
     </div>
+    <div class="row" style="margin-top: 8px">
+      <label class="check"><input type="checkbox" id="suggest-enabled"> 转写后自动推荐候选词</label>
+      <label class="check"><input type="checkbox" id="heard-fix-enabled"> 用易听成写法纠正转写文本</label>
+    </div>
     <div id="banner" class="banner" hidden></div>
   </header>
 
@@ -191,7 +210,10 @@
       <label class="check"><input type="checkbox" id="add-super"> 超级热词</label>
       <button type="submit">添加</button>
     </form>
-    <div class="muted" style="margin-top: 6px">权重 1～5 决定热词强度；超级热词开启后上游权重为 50，单次最多 50 个。</div>
+    <div class="row" style="margin-top: 6px">
+      <input id="add-heard" class="grow" placeholder="易听成写法（可选，用逗号、顿号或竖线分隔）" autocomplete="off">
+    </div>
+    <div class="muted" style="margin-top: 6px">权重 1～5 决定热词强度；超级热词开启后上游权重为 50，单次最多 50 个。易听成写法不进热词，只在转写返回前做精确替换。</div>
   </section>
 
   <section class="card">
@@ -201,6 +223,20 @@
     </div>
     <div id="list" class="list"></div>
     <div id="empty" class="muted" style="margin-top: 8px" hidden>还没有词条。添加后立即生效，下一次语音输入就会带上热词。</div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <h2 class="grow">候选词条</h2>
+      <span id="cand-counts" class="muted"></span>
+    </div>
+    <div id="candidates" class="list"></div>
+    <div id="cand-empty" class="muted" style="margin-top: 8px">没有新的候选词</div>
+    <div class="row" style="margin-top: 8px">
+      <button id="cand-add" type="button" disabled>加入所选（0）</button>
+      <button id="cand-dismiss" type="button" disabled>忽略所选</button>
+    </div>
+    <div class="muted" style="margin-top: 6px">候选词由转写文本自动提取，只推荐不自动写入。勾选后加入词库，忽略过的名字不再推荐。</div>
   </section>
 
   <section class="card">
@@ -258,14 +294,25 @@
     }
   }
 
+  /* 易听成写法输入：按逗号、顿号、竖线、分号与换行切分。 */
+  function splitHeard(value) {
+    return String(value || "")
+      .split(/[,，、|｜;；\n\r]+/)
+      .map(function (item) { return item.trim(); })
+      .filter(function (item) { return item !== ""; });
+  }
+
   function entryRow(entry) {
     var row = document.createElement("div");
     row.className = "entry" + (entry.enabled ? "" : " disabled");
 
+    var head = document.createElement("div");
+    head.className = "head";
+
     var term = document.createElement("span");
     term.className = "term";
     term.textContent = entry.term;
-    row.appendChild(term);
+    head.appendChild(term);
 
     var weight = document.createElement("select");
     weight.setAttribute("aria-label", "权重");
@@ -273,7 +320,7 @@
     weight.addEventListener("change", function () {
       host.postMessage({ type: "update", term: entry.term, weight: Number(weight.value) });
     });
-    row.appendChild(weight);
+    head.appendChild(weight);
 
     var superLabel = document.createElement("label");
     superLabel.className = "check";
@@ -285,7 +332,7 @@
     });
     superLabel.appendChild(superBox);
     superLabel.appendChild(document.createTextNode("超级"));
-    row.appendChild(superLabel);
+    head.appendChild(superLabel);
 
     var enabledLabel = document.createElement("label");
     enabledLabel.className = "check";
@@ -297,7 +344,7 @@
     });
     enabledLabel.appendChild(enabledBox);
     enabledLabel.appendChild(document.createTextNode("启用"));
-    row.appendChild(enabledLabel);
+    head.appendChild(enabledLabel);
 
     var remove = document.createElement("button");
     remove.type = "button";
@@ -306,9 +353,98 @@
     remove.addEventListener("click", function () {
       host.postMessage({ type: "remove", term: entry.term });
     });
-    row.appendChild(remove);
+    head.appendChild(remove);
+
+    row.appendChild(head);
+
+    var heard = Array.isArray(entry.heard) ? entry.heard : [];
+    var heardLine = document.createElement("div");
+    heardLine.className = "heard-line";
+    if (heard.length > 0) {
+      var heardText = document.createElement("span");
+      heardText.textContent = "可能被识别成：" + heard.join("、");
+      heardLine.appendChild(heardText);
+    }
+    if (entry.note) {
+      var noteText = document.createElement("span");
+      noteText.textContent = "说明：" + entry.note;
+      heardLine.appendChild(noteText);
+    }
+    var heardInput = document.createElement("input");
+    heardInput.type = "text";
+    heardInput.value = heard.join("、");
+    heardInput.placeholder = "易听成写法（可选）";
+    heardInput.setAttribute("aria-label", "易听成写法");
+    heardInput.addEventListener("change", function () {
+      host.postMessage({ type: "update", term: entry.term, heard: splitHeard(heardInput.value) });
+    });
+    heardLine.appendChild(heardInput);
+    row.appendChild(heardLine);
 
     return row;
+  }
+
+  function candidateRow(candidate) {
+    var row = document.createElement("div");
+    row.className = "entry";
+
+    var head = document.createElement("div");
+    head.className = "head";
+
+    var heard = Array.isArray(candidate.heard) ? candidate.heard : [];
+    var box = document.createElement("input");
+    box.type = "checkbox";
+    box.className = "cand-check";
+    box.setAttribute("data-name", candidate.name);
+    box.setAttribute("aria-label", "选择候选 " + candidate.name);
+    box.checked = heard.length > 0;
+    box.addEventListener("change", updateCandidateButtons);
+    head.appendChild(box);
+
+    var name = document.createElement("span");
+    name.className = "term";
+    name.textContent = candidate.name;
+    head.appendChild(name);
+
+    var count = document.createElement("span");
+    count.className = "muted";
+    count.textContent = "出现 " + (Number(candidate.count) || 1) + " 次";
+    head.appendChild(count);
+
+    row.appendChild(head);
+
+    var line = document.createElement("div");
+    line.className = "heard-line";
+    if (heard.length > 0) {
+      var heardText = document.createElement("span");
+      heardText.textContent = "可能识别成：" + heard.join("、");
+      line.appendChild(heardText);
+    }
+    if (candidate.note) {
+      var noteText = document.createElement("span");
+      noteText.textContent = "说明：" + candidate.note;
+      line.appendChild(noteText);
+    }
+    if (line.childNodes.length > 0) row.appendChild(line);
+
+    return row;
+  }
+
+  function selectedCandidates() {
+    var boxes = $("candidates").querySelectorAll("input.cand-check");
+    var names = [];
+    for (var i = 0; i < boxes.length; i += 1) {
+      if (boxes[i].checked) names.push(boxes[i].getAttribute("data-name"));
+    }
+    return names;
+  }
+
+  function updateCandidateButtons() {
+    var count = selectedCandidates().length;
+    var addButton = $("cand-add");
+    addButton.textContent = "加入所选（" + count + "）";
+    addButton.disabled = count === 0;
+    $("cand-dismiss").disabled = count === 0;
   }
 
   function renderState(state) {
@@ -338,6 +474,10 @@
     $("data-dir").textContent = state.dataDir || "—";
     $("log-file").textContent = state.logFile || "—";
 
+    var settings = state.settings || {};
+    $("suggest-enabled").checked = settings.suggestEnabled !== false;
+    $("heard-fix-enabled").checked = settings.heardFixEnabled !== false;
+
     entries = glossary.state === "ok" && Array.isArray(glossary.entries) ? glossary.entries : [];
     var list = $("list");
     list.replaceChildren();
@@ -354,6 +494,15 @@
       if (glossary.total > glossary.shown) parts.push("面板只显示前 " + glossary.shown + " 条，其余请用外部编辑器改文件");
     }
     $("counts").textContent = parts.join(" · ");
+
+    var candidates = state.candidates || {};
+    var candidateEntries = Array.isArray(candidates.entries) ? candidates.entries : [];
+    var candidateList = $("candidates");
+    candidateList.replaceChildren();
+    for (var c = 0; c < candidateEntries.length; c += 1) candidateList.appendChild(candidateRow(candidateEntries[c]));
+    $("cand-empty").hidden = candidateEntries.length !== 0;
+    $("cand-counts").textContent = candidateEntries.length > 0 ? "共 " + (Number(candidates.total) || candidateEntries.length) + " 条" : "";
+    updateCandidateButtons();
   }
 
   host.onMessage(function (message) {
@@ -377,16 +526,42 @@
       type: "add",
       term: term,
       weight: Number($("add-weight").value) || limits.defaultWeight || 4,
-      superHot: $("add-super").checked
+      superHot: $("add-super").checked,
+      heard: splitHeard($("add-heard").value)
     });
     input.value = "";
     $("add-super").checked = false;
+    $("add-heard").value = "";
     input.focus();
   });
 
   $("enable").addEventListener("click", function () { host.postMessage({ type: "enable" }); });
   $("disable").addEventListener("click", function () { host.postMessage({ type: "disable" }); });
   $("refresh").addEventListener("click", function () { host.postMessage({ type: "refresh" }); });
+
+  $("suggest-enabled").addEventListener("change", function () {
+    host.postMessage({ type: "setSuggestEnabled", enabled: $("suggest-enabled").checked });
+  });
+  $("heard-fix-enabled").addEventListener("change", function () {
+    host.postMessage({ type: "setHeardFixEnabled", enabled: $("heard-fix-enabled").checked });
+  });
+
+  $("cand-add").addEventListener("click", function () {
+    var names = selectedCandidates();
+    if (!names.length) {
+      showFeedback(false, "请先勾选要加入的候选词");
+      return;
+    }
+    host.postMessage({ type: "candidateAdd", names: names });
+  });
+  $("cand-dismiss").addEventListener("click", function () {
+    var names = selectedCandidates();
+    if (!names.length) {
+      showFeedback(false, "请先勾选要忽略的候选词");
+      return;
+    }
+    host.postMessage({ type: "candidateDismiss", names: names });
+  });
 
   $("import").addEventListener("click", function () {
     var path = $("import-path").value.trim();

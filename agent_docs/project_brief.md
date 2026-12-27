@@ -29,6 +29,6 @@
 
 ## AI Position
 
-- AI is used for: 语音识别（增强走百炼 `qwen-audio-3.1-asr-flash` 加即时热词，降级走 `qwen3-asr-flash` 直连）与转写后的候选词提取（百炼文本模型，默认 `qwen-turbo`）。
+- AI is used for: 语音识别（增强走百炼 `qwen-audio-3.1-asr-flash` 加即时热词，降级走 `qwen3-asr-flash` 直连）与转写后的候选词提取（百炼文本模型，默认 `qwen-flash`）。
 - AI is not used for: 词条自动写入（候选只推荐，用户勾选后才进词库）、拼音近似替换、整句改写、上下文增强、任何 OpenAI/GPT/Codex 服务；插件不注册 AI 工具。
 - Human approval required for: 真实音频的付费转写、探针调用与真实文本模型调用；启用与停用命令由用户在 Alma 里执行，插件不自动切换全局语音设置。

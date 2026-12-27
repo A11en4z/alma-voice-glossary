@@ -4,10 +4,10 @@ Update this after major decisions, completed phases, or bugs that future agents 
 
 ## Current State
 
-- Current task: Alma 语音术语库插件。实现、独立审查两轮与运行时验收都已完成；`plugin/`（9 个文件）、`scripts/install.mjs`、`tests/`（7 个测试文件）已落库，单测 `node --test tests/` 125 项全绿（含启动期 API 就绪竞态的 6 项回归）。插件已安装（`~/.config/alma/plugins/voice-glossary/`，Alma 里 enabled）、`featureEnabled=false`。
-- Current phase: MVP 实现完成（125 项单测）、独立审查两轮通过、运行时验收：AC1/AC3/AC5/AC6/AC8/AC11 通过，AC2/AC9/AC10 部分通过，AC4 未验证（需重启 Alma 带 `ALMA_VOICE_GLOSSARY_UPSTREAM`），AC7 已在真机重启中复验通过。验收报告是 `docs/acceptance-AlmaVoiceGlossary.md`。v2 增量（易听成写法与转写后候选词推荐）的需求与设计已写完，只改文档，没有改代码、没有提交。
-- Next step: 等老板确认候选推荐与易听成写法纠正的默认开关、文本模型 `qwen-turbo` 是否可用与单价，然后进 v2 实现；MVP 剩下的桌面端人工项（AC4 的桩部分、AC2 的 T2 资产）另算。
-- Blocked by: 无。桌面客户端 5 项与上游 2 项待实测。
+- Current task: Alma 语音术语库插件。MVP 实现、独立审查两轮与运行时验收都已完成；v2 增量（易听成写法与转写后候选词推荐）的源码与测试也已落地：`plugin/`（12 个文件，新增 `heard-fix.ts`、`candidates.ts`、`suggest.ts`）、`scripts/install.mjs`、`tests/`（10 个测试文件），单测 `node --test tests/` **187 项全绿**（v2 新增 62 项）。插件已安装（`~/.config/alma/plugins/voice-glossary/`，Alma 里 enabled）、`featureEnabled=false`。
+- Current phase: v2 增量实现完成（AC12–AC17 的桩测/单测覆盖），已装进 Alma 并 refresh（`status=enabled` 无 error）。**真实文本模型实测发现 `qwen-turbo` 在该账号返回 HTTP 404 `Model not exist`**，同端点 `qwen-plus` 与 `qwen-flash` 可用（响应形态与 `usage` 已确认）；主控已拍板把 `SUGGEST_MODEL` 改为 `qwen-flash`（重装 + refresh 已完成）。候选提取在真机上还没跑通过一次成功的提取。MVP 验收报告是 `docs/acceptance-AlmaVoiceGlossary.md`。
+- Next step: v2 的 AC12–AC17 真机验收（面板候选区、开关、`heard` 替换、一次真实候选提取）与 v2 独立审查另算。
+- Blocked by: 真机验收需要启用插件（1 次付费启用校验）与真实文本模型调用，等老板同意。桌面客户端 5 项与上游 2 项待实测。
 
 ## Decisions
 
@@ -35,14 +35,21 @@ Update this after major decisions, completed phases, or bugs that future agents 
 - 2026-12-27 事件：本轮开始时 Alma 并非「未改动」状态——插件已装且启用，私有设置 `featureEnabled=true`、全局设置指向 23901、状态栏「术语库增强」，且有外部操作在并发执行 `voice-glossary.enable` / `disable`（日志里有 03:30:28Z 与 03:31:48Z 两条 `enableCheck`）。本轮没有发起真实计费转写。
 
 - 2026-12-27 （v2 设计）词条的 `heard` 只做面板展示与转写文本的精确替换，不进 `vocabulary`、不做拼音近似；替换默认开、面板可关，因为降级链路不带热词，已知错写靠这一步改回正词。
-- 2026-12-27 （v2 设计）候选词在响应写出之后异步提取，用同一个百炼账号的文本模型（默认 `qwen-turbo`、端点 `text-generation/generation`），同一时刻只跑一次、超时 8 秒，失败只写一行 `event=suggest` 日志；候选只推荐，用户在面板勾选后才写词库。
+- 2026-12-27 （v2 设计）候选词在响应写出之后异步提取，用同一个百炼账号的文本模型（默认 `qwen-flash`、端点 `text-generation/generation`），同一时刻只跑一次、超时 8 秒，失败只写一行 `event=suggest` 日志；候选只推荐，用户在面板勾选后才写词库。
 - 2026-12-27 （v2 设计）转写文本只发百炼文本生成端点，不落盘、不进日志；`candidates.json` 只存 name、note、heard、计数与时间，已忽略名单存 `glossary-dismissed.json`。
 - 2026-12-27 （v2 设计）候选推荐默认开、易听成写法纠正默认开，两个开关持久化在插件私有设置（`suggestEnabled`、`heardFixEnabled`），取值待老板拍板。
+- 2026-12-27 （v2 实现）`heard` 与 `note` 只在原始词条里有这个字段时才写回（`normalizeEntry` 不注入空的 `heard: []` / `note: ""`），所以旧格式文件与面板新加的基本词条不会被塞进空字段；读盘时缺字段按空数组与空串处理。`heard` 违规（非字符串数组、某项没通过 `validateTerm`、去重后超过 8 项）时整条词条按违规跳过。
+- 2026-12-27 （v2 实现）跨词条冲突（写法与任一词条术语相同、或被两个词条同时声明）在读盘时不判违规，只在两处生效：构建替换规则时剔除该规则（歧义判断包含停用词条的声明，宁可这条规则不生效），以及面板提交/候选加入时整次拒绝并提示原因。
+- 2026-12-27 （v2 实现）`ALMA_VOICE_GLOSSARY_UPSTREAM` 仍是裸 origin 规则，但覆盖生效时插件把两条链路的标准路径接在 origin 后面（识别 `…/multimodal-generation/generation`、候选提取 `…/text-generation/generation`），桩按路径 + 请求体 `model` 区分。`resolveUpstreamEndpoint` 因此返回 `{url, suggestUrl, label, ignoredReason}`。
+- 2026-12-27 （v2 实现）候选提取由 `main.ts` 在 `server.ts` 的 `onTranscribed` 回调里编排（`res.end` 之后触发、异常吞掉）：先读术语库选前 200 条启用术语，再用 `suggest.ts` 的单飞 runner 发请求（超时 8 秒、`dispose` 时 abort），解析校验后用 `mergeCandidates` 写 `candidates.json`，最后写一行 `event=suggest` 的元数据日志（`candidates` 是本次通过校验的条数、`merged` 是合并进文件的条数）。已忽略名单里的名字在校验与写盘两处都过滤。
+- 2026-12-27 （v2 实现）候选加入词库时整次拒绝而不是部分写入（某个候选的 `heard` 与现有词条术语相同或被别的词条声明时）。加入成功后才从候选文件移除；忽略候选会同时写 `glossary-dismissed.json` 并从候选文件移除。
+- 2026-12-27 （v2 实测）真实调用百炼文本生成端点 3 次（预算 3 次，全花完）：`qwen-turbo` → HTTP 404 `InvalidParameter / Model not exist`；`qwen-plus` → 200 / 1448 ms；`qwen-flash` → 200 / 702 ms。`parameters.result_format: "message"` 被接受，返回 `output.choices[0].message.content` 是**字符串**（不是数组）、`finish_reason: "stop"`、顶层键 `output, usage, request_id`，`usage = {input_tokens, output_tokens, total_tokens, prompt_tokens_details:{cached_tokens}}`。`extractText` 已兼容字符串与数组两种 content 形态。主控随后拍板把 `SUGGEST_MODEL` 改为 `qwen-flash`（测试里对模型名的断言改成引用常量 `SUGGEST_MODEL`，`state.test.ts` 的夹具字面量改 `qwen-flash`）。
 
 ## AI / Tooling Decisions
 
 - 2026-12-26 识别模型定为百炼 `qwen-audio-3.1-asr-flash`（主链路）与 `qwen3-asr-flash`（降级）。
 - 2026-12-26 测试接缝只认环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM`，不进清单、插件设置与面板。
+- 2026-12-27 候选提取文本模型定为百炼 `qwen-flash`（同账号/密钥/region，端点 `text-generation/generation`）：`qwen-turbo` 在该账号 404 `Model not exist`，`qwen-plus` 也 200 但 1.45 s 比 `qwen-flash` 的 0.70 s 慢。
 - 2026-12-26 不使用任何 OpenAI/GPT/Codex 相关服务与工具。
 
 ## Known Issues
@@ -67,3 +74,5 @@ Update this after major decisions, completed phases, or bugs that future agents 
 - [x] 启动竞态修复（用户重启 Alma 后状态栏卡在「错误：读不到 Alma 设置」）：`activate` 读设置加有界重试 + 后台复查，`dispose`/手动启停清理定时器；`tests/main.test.ts` 新增 6 项启动竞态回归（API 晚就绪、一直读不到、后台复查补对齐、dispose 后不再复查），`node --test tests/` 125 项全绿
 - [x] 面板配色改成跟随 Alma 主题的中性风格（`plugin/panel.html` 只改 CSS + 给 `#status` 加 `data-kind` 语义属性，未改 id/结构与消息协议）：去掉 `--alma-accent` 大面积背景，主操作留 `--alma-primary`，危险操作 `--alma-destructive` 文字，卡片/胶囊/反馈用中性 `--alma-muted` + `--alma-border`；`node --test tests/` 125 项全绿，refresh 后状态与设置不变
 - [x] v2 增量设计文档：PRD 的 v2 章节与 AC12–AC17、TechDesign 的 v2 增量设计、`AGENTS.md` 与 `agent_docs/` 的 AI 边界同步（未改代码、未提交）
+- [x] v2 增量实现：新增 `plugin/heard-fix.ts`、`plugin/candidates.ts`、`plugin/suggest.ts`，扩展 `glossary.ts`（`heard`/`note` 校验与导入导出）、`server.ts`（文本纠正、`fixed` 日志字段、响应后的 `onTranscribed` 接缝）、`main.ts`（两个开关、候选提取编排、面板候选区消息、`dispose` 中止在途提取）、`state.ts`（`event=suggest` 日志行）、`constants.ts`、`panel.html`（`可能被识别成` 行 + `note`、候选词条区、两个开关）；测试从 125 项增到 **187 项**（新增 `tests/heard-fix.test.ts`、`tests/candidates.test.ts`、`tests/suggest.test.ts`，`glossary`/`state`/`server-pipeline`/`main` 追加 v2 用例）；`node scripts/install.mjs` + refresh 后 `status=enabled` 无 error、状态栏 `未启用`、`featureEnabled=false`、`whisper.provider=dashscope`、23901 不监听；真实文本模型 3 次调用确认 `qwen-turbo` 不可用（404）、`qwen-plus`/`qwen-flash` 可用
+- [x] 候选提取文本模型改为 `qwen-flash`（`plugin/constants.ts` 的 `SUGGEST_MODEL`）：`tests/main.test.ts` 的两处模型断言改为引用常量 `SUGGEST_MODEL`、`tests/state.test.ts` 夹具字面量改 `qwen-flash`；`AGENTS.md` / `agent_docs/project_brief.md` / `agent_docs/tech_stack.md` 同步模型名（保留 `qwen-turbo` 404 的实测说明）；`node --test tests/` 187 项全绿；重装 + refresh 后 `status=enabled` 无 error、状态栏 `未启用`、`featureEnabled=false`、`whisper.provider=dashscope`、23901 不监听（本轮 0 次真实调用）

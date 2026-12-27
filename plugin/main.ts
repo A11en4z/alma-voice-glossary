@@ -7,8 +7,11 @@ import path from "node:path";
 
 import {
   ALMA_BASE_URL,
+  CANDIDATES_FILE,
+  CANDIDATES_MAX,
   DATA_DIR,
   DEFAULT_WEIGHT,
+  DISMISSED_FILE,
   DISPOSE_BUDGET_MS,
   ENABLE_CHECK_WAV_MS,
   EXPORTS_DIR,
@@ -23,8 +26,10 @@ import {
   PORT,
   SETTINGS_TIMEOUT_MS,
   SETTING_FEATURE_ENABLED,
+  SETTING_HEARD_FIX_ENABLED,
   SETTING_LOCAL_TOKEN,
   SETTING_SNAPSHOT,
+  SETTING_SUGGEST_ENABLED,
   STARTUP_SETTINGS_ATTEMPT_TIMEOUT_MS,
   STARTUP_SETTINGS_RECHECK_MAX,
   STARTUP_SETTINGS_RECHECK_MS,
@@ -34,19 +39,36 @@ import {
   STATUS_TEXT_GLOSSARY_CORRUPT,
   STATUS_TEXT_NO_KEY,
   STATUS_TEXT_SETTINGS_UNREADABLE,
+  SUGGEST_MAX_PER_RUN,
+  SUGGEST_MODEL,
+  SUGGEST_TIMEOUT_MS,
   UPSTREAM_TIMEOUT_MS,
   WEIGHT_MAX,
   WEIGHT_MIN,
   portBusyText,
 } from "./constants.ts";
 import {
+  dismissNames,
+  isDismissed,
+  loadCandidates,
+  mergeCandidateIntoGlossary,
+  mergeCandidates,
+  mutateCandidates,
+  readDismissed,
+  removeCandidatesByName,
+} from "./candidates.ts";
+import type { Candidate } from "./candidates.ts";
+import {
   addEntry,
   buildVocabulary,
+  checkHeardSubmission,
   countInvalidSameTerm,
   deleteEntry,
+  entryHeard,
   exportGlossary,
   mergeImported,
   mutateGlossary,
+  normalizeHeard,
   parseImportText,
   patchEntry,
   readGlossary,
@@ -56,6 +78,7 @@ import {
 } from "./glossary.ts";
 import type { GlossaryEntry, Patch } from "./glossary.ts";
 import { createTranscriptionServer } from "./server.ts";
+import type { TranscribedInfo } from "./server.ts";
 import {
   captureSnapshot,
   buildEnablePatch,
@@ -67,7 +90,9 @@ import {
   writeAlmaSettings,
 } from "./settings-bridge.ts";
 import type { AlmaSettings, SettingsRead, SettingsSnapshot } from "./settings-bridge.ts";
-import { StatusState, appendLogLine, redactSummary } from "./state.ts";
+import { StatusState, appendLogLine, redactSummary, suggestLogRecord } from "./state.ts";
+import type { SuggestLogFields } from "./state.ts";
+import { createSuggestRunner, extractJsonArray, selectSuggestTerms, validateSuggestItems } from "./suggest.ts";
 import {
   buildPrimaryBody,
   buildSilentWav,
@@ -103,6 +128,12 @@ export type PluginDeps = {
   glossaryFile?: string;
   logFile?: string;
   exportsDir?: string;
+  /** 候选文件与已忽略名单；单测注入临时目录，生产取 constants.ts 的默认路径。 */
+  candidatesFile?: string;
+  dismissedFile?: string;
+  /** 候选提取的文本模型与单次超时（默认取 constants.ts）。 */
+  suggestModel?: string;
+  suggestTimeoutMs?: number;
   /** 启动期等 Alma 设置接口就绪的时长 / 重试间隔 / 后台复查间隔与次数（默认取 constants.ts）。 */
   startupWaitMs?: number;
   startupRetryMs?: number;
@@ -164,6 +195,10 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
   const glossaryFile = deps.glossaryFile ?? GLOSSARY_FILE;
   const logFile = deps.logFile ?? LOG_FILE;
   const exportsDir = deps.exportsDir ?? EXPORTS_DIR;
+  const candidatesFile = deps.candidatesFile ?? CANDIDATES_FILE;
+  const dismissedFile = deps.dismissedFile ?? DISMISSED_FILE;
+  const suggestModel = deps.suggestModel ?? SUGGEST_MODEL;
+  const suggestTimeoutMs = deps.suggestTimeoutMs ?? SUGGEST_TIMEOUT_MS;
   const dataDir = typeof deps.glossaryFile === "string" ? path.dirname(glossaryFile) : DATA_DIR;
 
   let featureEnabled = false;
@@ -173,6 +208,10 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
   let disposed = false;
   let mutating = false;
   let envWarned = false;
+  // v2 两个开关：默认开，面板可关，状态持久化在插件私有设置。
+  let suggestEnabled = true;
+  let heardFixEnabled = true;
+  const suggestRunner = createSuggestRunner();
 
   let statusItem: any = null;
   let panel: any = null;
@@ -220,7 +259,13 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
     state,
     runtime: () => {
       const endpoint = resolveUpstream();
-      return { localToken, apiKey, upstreamUrl: endpoint.url, upstreamLabel: endpoint.label };
+      return {
+        localToken,
+        apiKey,
+        upstreamUrl: endpoint.url,
+        upstreamLabel: endpoint.label,
+        heardFixEnabled,
+      };
     },
     onStateChange: refreshStatus,
     log: (message) => safeLog("warn", message),
@@ -228,6 +273,10 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
     host: HOST,
     glossaryFile,
     logFile,
+    // 候选提取在响应写出之后异步跑，不在响应路径上等待模型。
+    onTranscribed: (info: TranscribedInfo) => {
+      void handleTranscribed(info);
+    },
   });
 
   // -------------------------------------------------------------------------
@@ -642,11 +691,117 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
   };
 
   // -------------------------------------------------------------------------
+  // 转写后候选词提取：响应写出之后异步跑，失败只写一行 event=suggest 日志，
+  // 不改状态栏、不弹通知、不影响已经写出的转写响应。转写文本只在进程内传递。
+  // -------------------------------------------------------------------------
+
+  const logSuggest = (fields: Partial<SuggestLogFields>): void => {
+    appendLogLine(
+      suggestLogRecord(now(), {
+        model: suggestModel,
+        upstreamMs: fields.upstreamMs ?? 0,
+        inputTokens: fields.inputTokens ?? null,
+        outputTokens: fields.outputTokens ?? null,
+        candidates: fields.candidates ?? 0,
+        merged: fields.merged ?? 0,
+        errorCode: fields.errorCode ?? null,
+        errorSummary: fields.errorSummary ?? null,
+        upstream: fields.upstream ?? state.upstreamLabel,
+      }),
+      logFile,
+    );
+  };
+
+  const handleTranscribed = async (info: TranscribedInfo): Promise<void> => {
+    if (disposed || !suggestEnabled) return;
+    try {
+      const key = apiKey;
+      if (!key) {
+        logSuggest({ errorCode: "missing_api_key", errorSummary: "未配置百炼密钥" });
+        return;
+      }
+      const endpoint = resolveUpstream();
+      const glossary = readGlossary(glossaryFile);
+      const entries = glossary.ok ? glossary.entries : [];
+      const terms = selectSuggestTerms(entries);
+      const outcome = await suggestRunner.run(
+        { text: info.text, terms },
+        { apiKey: key, endpointUrl: endpoint.suggestUrl, model: suggestModel, timeoutMs: suggestTimeoutMs, fetchImpl },
+      );
+      const usage = {
+        upstreamMs: outcome.upstreamMs,
+        inputTokens: outcome.inputTokens,
+        outputTokens: outcome.outputTokens,
+        upstream: endpoint.label,
+      };
+      if (outcome.status !== "ok") {
+        logSuggest({ ...usage, errorCode: outcome.errorCode ?? "error", errorSummary: outcome.errorSummary });
+        return;
+      }
+      const parsed = extractJsonArray(outcome.rawText);
+      if (!parsed.ok) {
+        logSuggest({ ...usage, errorCode: parsed.reason });
+        return;
+      }
+      const dismissed = readDismissed(dismissedFile);
+      const items = validateSuggestItems(parsed.items, { existing: entries, dismissed, max: SUGGEST_MAX_PER_RUN });
+      if (items.length === 0) {
+        logSuggest({ ...usage, errorCode: "empty" });
+        return;
+      }
+      const seen = now().toISOString();
+      const incoming: Candidate[] = items
+        .filter((item) => !isDismissed(dismissed, item.name))
+        .map((item) => ({
+          name: item.name,
+          note: item.note,
+          heard: item.heard,
+          count: 1,
+          firstSeen: seen,
+          lastSeen: seen,
+        }));
+      let merged = 0;
+      await mutateCandidates(
+        (current) => {
+          const result = mergeCandidates(current, incoming, { max: CANDIDATES_MAX });
+          merged = result.merged;
+          return result.entries;
+        },
+        candidatesFile,
+        now(),
+      );
+      logSuggest({ ...usage, candidates: items.length, merged });
+      if (merged > 0) postPanelState();
+    } catch (error) {
+      safeLog("warn", `候选提取异常：${describeError(error)}`);
+      logSuggest({ errorCode: "exception", errorSummary: describeError(error) });
+    }
+  };
+
+  // -------------------------------------------------------------------------
   // 面板
   // -------------------------------------------------------------------------
 
+  const buildPanelCandidates = () => {
+    const loaded = loadCandidates(candidatesFile, now());
+    return {
+      total: loaded.entries.length,
+      shown: Math.min(loaded.entries.length, CANDIDATES_MAX),
+      corrupt: loaded.corrupt,
+      entries: loaded.entries.slice(0, CANDIDATES_MAX).map((candidate) => ({
+        name: candidate.name,
+        note: candidate.note,
+        heard: candidate.heard,
+        count: candidate.count,
+        lastSeen: candidate.lastSeen,
+      })),
+    };
+  };
+
   const buildPanelState = () => {
     const glossary = readGlossary(glossaryFile);
+    const candidates = buildPanelCandidates();
+    const settings = { suggestEnabled, heardFixEnabled };
     if (!glossary.ok) {
       return {
         type: "state",
@@ -654,6 +809,8 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         status: { kind: state.kind, text: state.text, tooltip: state.tooltip },
         upstream: state.upstreamLabel,
         glossary: { state: "corrupt", reason: glossary.reason, total: 0, entries: [] },
+        candidates,
+        settings,
         limits: {
           maxEntries: PANEL_MAX_ENTRIES,
           maxHotwords: MAX_HOTWORDS,
@@ -685,8 +842,12 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
           weight: entry.weight,
           superHot: entry.superHot === true,
           enabled: entry.enabled === true,
+          heard: entryHeard(entry),
+          note: typeof entry.note === "string" ? entry.note : "",
         })),
       },
+      candidates,
+      settings,
       limits: {
         maxEntries: PANEL_MAX_ENTRIES,
         maxHotwords: MAX_HOTWORDS,
@@ -716,6 +877,30 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
       /* ignore */
     }
     postPanelState();
+  };
+
+  /** 面板传来的易听成写法数组：未传表示不改，传了就必须是字符串数组且逐项通过校验。 */
+  const parseHeardInput = (raw: unknown, term: string): { ok: true; value: string[] } | { ok: false; reason: string } => {
+    if (raw === undefined) return { ok: true, value: [] };
+    const normalized = normalizeHeard(raw, term);
+    if (!normalized.ok) return { ok: false, reason: normalized.reason };
+    return { ok: true, value: normalized.value };
+  };
+
+  /** 面板传来的候选名字数组，去空去重；没有可用名字时返回 null。 */
+  const messageNames = (raw: unknown): string[] | null => {
+    if (!Array.isArray(raw)) return null;
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      const key = termKey(trimmed);
+      if (key === "" || seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+    }
+    return out.length > 0 ? out : null;
   };
 
   const handlePanelMessage = async (message: any): Promise<void> => {
@@ -757,6 +942,17 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         return;
       }
       const superHot = message?.superHot === true;
+      const heard = parseHeardInput(message?.heard, term.value);
+      if (!heard.ok) {
+        postPanelFeedback(false, heard.reason);
+        return;
+      }
+      const currentRead = readGlossary(glossaryFile);
+      const conflict = checkHeardSubmission(currentRead.ok ? currentRead.entries : [], term.value, heard.value);
+      if (conflict) {
+        postPanelFeedback(false, conflict.reason);
+        return;
+      }
       let duplicate = false;
       try {
         await mutateGlossary((current: GlossaryEntry[]) => {
@@ -764,7 +960,7 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
             duplicate = true;
             return current;
           }
-          return addEntry(current, term.value, weight.value, superHot);
+          return addEntry(current, term.value, weight.value, superHot, { heard: heard.value });
         }, glossaryFile);
       } catch (error) {
         postPanelFeedback(false, importError(error));
@@ -806,7 +1002,34 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         }
         patch.enabled = message.enabled;
       }
-      if (patch.weight === undefined && patch.superHot === undefined && patch.enabled === undefined) {
+      if (message?.heard !== undefined) {
+        const heard = parseHeardInput(message.heard, rawTerm);
+        if (!heard.ok) {
+          postPanelFeedback(false, heard.reason);
+          return;
+        }
+        const heardRead = readGlossary(glossaryFile);
+        const conflict = checkHeardSubmission(heardRead.ok ? heardRead.entries : [], rawTerm, heard.value);
+        if (conflict) {
+          postPanelFeedback(false, conflict.reason);
+          return;
+        }
+        patch.heard = heard.value;
+      }
+      if (message?.note !== undefined) {
+        if (typeof message.note !== "string") {
+          postPanelFeedback(false, "说明必须是字符串");
+          return;
+        }
+        patch.note = message.note;
+      }
+      if (
+        patch.weight === undefined &&
+        patch.superHot === undefined &&
+        patch.enabled === undefined &&
+        patch.heard === undefined &&
+        patch.note === undefined
+      ) {
         postPanelFeedback(false, "没有要修改的字段");
         return;
       }
@@ -851,6 +1074,103 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
       );
       return;
     }
+    if (type === "candidateAdd") {
+      const names = messageNames(message?.names);
+      if (names === null) {
+        postPanelFeedback(false, "请先勾选要加入的候选词");
+        return;
+      }
+      const loaded = loadCandidates(candidatesFile, now());
+      const byKey = new Map(loaded.entries.map((candidate) => [termKey(candidate.name), candidate]));
+      const picked: Candidate[] = [];
+      const missing: string[] = [];
+      for (const name of names) {
+        const candidate = byKey.get(termKey(name));
+        if (candidate) picked.push(candidate);
+        else missing.push(name);
+      }
+      if (picked.length === 0) {
+        postPanelFeedback(false, "所选候选词已不在候选列表里");
+        return;
+      }
+      // 跨词条冲突整次拒绝并提示原因，不做部分写入。
+      const glossaryRead = readGlossary(glossaryFile);
+      let working: GlossaryEntry[] = glossaryRead.ok ? glossaryRead.entries : [];
+      for (const candidate of picked) {
+        const checked = validateTerm(candidate.name);
+        if (!checked.ok) {
+          postPanelFeedback(false, checked.reason);
+          return;
+        }
+        const conflict = checkHeardSubmission(working, candidate.name, candidate.heard);
+        if (conflict) {
+          postPanelFeedback(false, `加入失败：候选「${candidate.name}」${conflict.reason}`);
+          return;
+        }
+        working = mergeCandidateIntoGlossary(working, candidate).entries;
+      }
+      let added = 0;
+      let updated = 0;
+      try {
+        await mutateGlossary((current: GlossaryEntry[]) => {
+          let next = current;
+          for (const candidate of picked) {
+            const result = mergeCandidateIntoGlossary(next, candidate);
+            next = result.entries;
+            if (result.added) added += 1;
+            if (result.updated) updated += 1;
+          }
+          return next;
+        }, glossaryFile);
+      } catch (error) {
+        postPanelFeedback(false, importError(error));
+        return;
+      }
+      try {
+        await mutateCandidates(
+          (current) => removeCandidatesByName(current, picked.map((candidate) => candidate.name)),
+          candidatesFile,
+          now(),
+        );
+      } catch (error) {
+        safeLog("warn", `清理已加入的候选失败：${describeError(error)}`);
+      }
+      const extra = missing.length > 0 ? `（另有 ${missing.length} 条已不在候选列表里）` : "";
+      postPanelFeedback(true, `已加入 ${picked.length} 条词条：新增 ${added} 条，补充已有词条 ${updated} 条${extra}`);
+      return;
+    }
+    if (type === "candidateDismiss") {
+      const names = messageNames(message?.names);
+      if (names === null) {
+        postPanelFeedback(false, "请先勾选要忽略的候选词");
+        return;
+      }
+      try {
+        await dismissNames(names, dismissedFile);
+        await mutateCandidates((current) => removeCandidatesByName(current, names), candidatesFile, now());
+      } catch (error) {
+        postPanelFeedback(false, `忽略失败：${redactSummary(describeError(error))}`);
+        return;
+      }
+      postPanelFeedback(true, `已忽略 ${names.length} 条候选，之后不再推荐`);
+      return;
+    }
+    if (type === "setSuggestEnabled" || type === "setHeardFixEnabled") {
+      if (typeof message?.enabled !== "boolean") {
+        postPanelFeedback(false, "开关必须是布尔值");
+        return;
+      }
+      if (type === "setSuggestEnabled") {
+        suggestEnabled = message.enabled;
+        await writePrivate(SETTING_SUGGEST_ENABLED, suggestEnabled);
+        postPanelFeedback(true, suggestEnabled ? "已开启转写后自动推荐候选词" : "已关闭转写后自动推荐候选词");
+      } else {
+        heardFixEnabled = message.enabled;
+        await writePrivate(SETTING_HEARD_FIX_ENABLED, heardFixEnabled);
+        postPanelFeedback(true, heardFixEnabled ? "已开启用易听成写法纠正转写文本" : "已关闭用易听成写法纠正转写文本");
+      }
+      return;
+    }
     postPanelFeedback(false, `未知操作：${type}`);
   };
 
@@ -873,6 +1193,9 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
   featureEnabled = (await readPrivate(SETTING_FEATURE_ENABLED, false)) === true;
   snapshot = (await readPrivate(SETTING_SNAPSHOT, null)) as SettingsSnapshot | null;
   localToken = String((await readPrivate(SETTING_LOCAL_TOKEN, "")) ?? "");
+  // v2 两个开关默认开，只有明确存了 false 才关。
+  suggestEnabled = (await readPrivate(SETTING_SUGGEST_ENABLED, true)) !== false;
+  heardFixEnabled = (await readPrivate(SETTING_HEARD_FIX_ENABLED, true)) !== false;
   resolveUpstream();
 
   let lastSettings: AlmaSettings | null = null;
@@ -1140,6 +1463,8 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
     disposed = true;
     // 先停掉启动期的后台复查，免得它在释放过程中又去读设置或绑端口。
     stopStartupRecheck();
+    // 中止在途的候选提取（超时 8 秒，别把 dispose 拖过预算）。
+    suggestRunner.abort();
     const deadline = Date.now() + disposeBudgetMs;
     const remaining = () => Math.max(0, deadline - Date.now());
     const budgetFor = (cap: number) => Math.max(1, Math.min(cap, remaining()));

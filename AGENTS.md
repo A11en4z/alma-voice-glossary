@@ -8,7 +8,7 @@
 ## Commands
 
 - `node scripts/install.mjs` — 把 `plugin/` 下的文件复制到 `~/.config/alma/plugins/voice-glossary/`（已存在则覆盖），并打印 refresh 命令。仓库的 `plugin/` 是唯一事实来源，改完源码要重新跑它再 refresh。
-- `node --test tests/` — 跑全部单测（7 个测试文件 125 项）。Node 24 的类型擦除直接导入 `plugin/` 里的模块，不依赖 Alma、不联网、不计费、不占用 23901、不写 `~/.config/alma/voice-glossary`。单个文件用 `node --test tests/glossary.test.ts`；`tests/index.js` 只是让目录参数在 Node 24 上能跑（Node 24 把 `--test` 的位置参数当 glob）。`tests/main.test.ts` 用假 context 加回环假 `/api/settings` 服务与上游桩覆盖 `main.ts` 的编排层（含启动期 API 未就绪的重试与后台复查）。
+- `node --test tests/` — 跑全部单测（10 个测试文件 187 项，含 v2 的 `tests/heard-fix.test.ts`、`tests/candidates.test.ts`、`tests/suggest.test.ts`）。Node 24 的类型擦除直接导入 `plugin/` 里的模块，不依赖 Alma、不联网、不计费、不占用 23901、不写 `~/.config/alma/voice-glossary`。单个文件用 `node --test tests/glossary.test.ts`；`tests/index.js` 只是让目录参数在 Node 24 上能跑（Node 24 把 `--test` 的位置参数当 glob）。`tests/main.test.ts` 用假 context 加回环假 `/api/settings` 服务与上游桩覆盖 `main.ts` 的编排层（含启动期 API 未就绪的重试与后台复查、v2 的候选提取与面板候选区）。
 - `curl -fsS -X POST http://127.0.0.1:23001/api/plugins/refresh` — 改完插件源码后让 Alma 重新编译并激活插件。插件由 Alma 内置 Bun 编译到 `%APPDATA%\alma\plugin-cache`，改源码不会自动生效；端口取 `ALMA_PORT`，默认 23001。
 - `curl -fsS http://127.0.0.1:23001/api/plugins/voice-glossary` — 查插件状态，`status` 应为 `enabled`、`enabled` 为 true 且没有 `error` 字段；`settings` 里是插件私有设置（`featureEnabled`、快照、本地 token）。
 - `curl -fsS -X POST http://127.0.0.1:23001/api/plugins/execute-command -H 'Content-Type: application/json' -d '{"commandId":"voice-glossary.enable","args":[]}'` — 启用命令，会调一次百炼做连通校验（付费约 0.0003 美元）；把 `commandId` 换成 `voice-glossary.disable`、`voice-glossary.openPanel`、`voice-glossary.import`、`voice-glossary.export` 分别是停用、打开面板、导入、导出。
@@ -34,7 +34,7 @@ Read only the documents needed for the task. Current progress belongs in `MEMORY
 - 不修改 Alma 服务端源码（`D:\Alma\alma-server`）。插件只能用 Alma 插件机制与回环 `PUT /api/settings` 改全局语音设置。
 - 插件源码里不能出现 `__filename` 与 `__dirname`，出现后 Alma 会生成包装文件。数据与插件路径用 `node:os` 的 `homedir()` 拼常量。
 - 插件进程里 `globalThis.Bun` 是 `undefined`，HTTP 服务只能用 `node:http`；编译产物里 `node:*` 保持外部 import。
-- 测试上游 `ALMA_VOICE_GLOSSARY_UPSTREAM` 只认 `http://127.0.0.1:<端口>` 或 `http://localhost:<端口>`，**不能带路径**。带 `/upstream` 之类路径会被忽略并 warn，插件随即去打真实百炼端点——写桩或测试夹具时 URL 只能给裸 origin，且要用 `resolveUpstreamEndpoint(env).label === "stub"` 兜底断言。
+- 测试上游 `ALMA_VOICE_GLOSSARY_UPSTREAM` 只认 `http://127.0.0.1:<端口>` 或 `http://localhost:<端口>`，**不能带路径**。带 `/upstream` 之类路径会被忽略并 warn，插件随即去打真实百炼端点——写桩或测试夹具时 URL 只能给裸 origin，且要用 `resolveUpstreamEndpoint(env).label === "stub"` 兜底断言。覆盖生效时插件自己把两条链路的标准路径接到裸 origin 后面（识别 `…/aigc/multimodal-generation/generation`、候选提取 `…/aigc/text-generation/generation`），桩按请求路径与请求体的 `model` 字段区分。
 - 设置快照跨 `dispose` 保留：`dispose` 只恢复全局设置、不清空快照（插件刷新后 `activate` 会重新对齐，用户停用插件后重新启用时停用命令还得靠它恢复原设置）；只有停用命令成功恢复、或确认全局设置没指向本插件时才清空。
 - 本地服务必须在 30 秒内写出响应头，并监听响应连接的 `close` 中止在途上游请求。Alma 对 `openai-compatible` 有 30 秒响应头超时加 3 次重试，超时会触发重发，上游重复调用、成本翻倍。
 - 本地服务失败时一律返回非 2xx。返回 200 但 `text` 不是字符串时，Alma 会静默当成空转写。
@@ -79,7 +79,7 @@ consequential decision; a multi-file edit alone is not an approval boundary.
 
 - **Model can see:** 用户口述音频、multipart 的 `language` 字段、启用词条的术语与权重；候选推荐开启时还有本次转写文本与启用词条的术语名（含说明）。
 - **Never send:** 百炼密钥以外的任何凭据、本地 token、设置快照、元数据日志、词条之外的本机文件；转写文本不落盘、不进日志、不进错误响应与通知。
-- **AI can do:** 外部网络调用，范围是百炼识别端点与百炼文本生成端点（同账号、同密钥、同 `region=cn`）。
+- **AI can do:** 外部网络调用，范围是百炼识别端点与百炼文本生成端点（同账号、同密钥、同 `region=cn`）。候选提取默认用 `qwen-flash`（`qwen-turbo` 在该账号返回 404 `Model not exist`，`qwen-plus` 亦可用）。
 - **Needs approval:** 真实音频的付费转写与 `probe.mjs`（实测 3 一轮 25 次约 0.0033 美元）；真实文本模型调用（确认模型可用性与单价）；切换全局语音设置的启用与停用命令由用户执行。
 - **How to verify behavior:** 回环桩上游加固定测试音频 `spikes/spike3/T1.wav`，候选提取用桩文本模型，判据见 `docs/PRD-AlmaVoiceGlossary-MVP.md` 的验收标准（AC1–AC11 与 v2 的 AC12–AC17）。
 - **Fallback:** 主链路遇到网络错误、超时、5xx 或 400 时降级到 `qwen3-asr-flash` 一次；降级也失败时本地服务返回非 2xx，语音输入报错，不返回空文本。候选提取失败、超时或开关关闭都不影响转写返回与状态栏四态。

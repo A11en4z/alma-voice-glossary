@@ -7,8 +7,10 @@ import {
   DEFAULT_WEIGHT,
   EXPORTS_DIR,
   GLOSSARY_FILE,
+  HEARD_MAX_PER_TERM,
   MAX_HOTWORDS,
   MAX_SUPER_HOTWORDS,
+  NOTE_MAX_CHARS,
   SUPER_WEIGHT,
   TERM_MAX_ASCII_SEGMENTS,
   TERM_MAX_CHARS,
@@ -21,6 +23,10 @@ export type GlossaryEntry = {
   weight: number;
   superHot: boolean;
   enabled: boolean;
+  /** 易听成写法：只用于面板展示与转写文本的精确替换，不进 vocabulary。 */
+  heard?: string[];
+  /** 说明：不参与识别，只在面板与候选区显示。 */
+  note?: string;
   [key: string]: unknown;
 };
 
@@ -33,6 +39,75 @@ const NON_ASCII = /[^\x00-\x7f]/;
 /** 术语去掉首尾空白后按 ASCII 大小写不敏感判重。 */
 export function termKey(term: string): string {
   return term.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/** 只把 ASCII 大写字母转小写，其余字符（含中日韩）原样保留。 */
+export function asciiLower(text: string): string {
+  return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/** 词条的易听成写法；旧文件缺这个字段时按空数组处理。 */
+export function entryHeard(entry: { heard?: unknown } | null | undefined): string[] {
+  const heard = entry?.heard;
+  if (!Array.isArray(heard)) return [];
+  return heard.filter((item): item is string => typeof item === "string");
+}
+
+/**
+ * 规范化易听成写法数组：丢弃空串、与本词条术语相同的项，按 termKey 去重。
+ * 类型不符、某项没通过 validateTerm、去重后超过 HEARD_MAX_PER_TERM 时整条词条违规。
+ */
+export function normalizeHeard(raw: unknown, term: string): Valid<string[]> | InvalidReason {
+  if (raw === undefined || raw === null) return { ok: true, value: [] };
+  if (!Array.isArray(raw)) return { ok: false, reason: "易听成写法必须是字符串数组" };
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const selfKey = termKey(term);
+  for (const item of raw) {
+    if (typeof item !== "string") return { ok: false, reason: "易听成写法必须是字符串" };
+    const trimmed = item.trim();
+    if (trimmed === "") continue;
+    const checked = validateTerm(trimmed);
+    if (!checked.ok) return { ok: false, reason: `易听成写法：${checked.reason}` };
+    const key = termKey(checked.value);
+    if (key === selfKey) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(checked.value);
+  }
+  if (out.length > HEARD_MAX_PER_TERM) {
+    return { ok: false, reason: `易听成写法不得超过 ${HEARD_MAX_PER_TERM} 项` };
+  }
+  return { ok: true, value: out };
+}
+
+/** 跨词条判断：同一个写法被两个不同术语声明，或写法与任一词条术语相同。返回拒绝原因，没问题时返回 null。 */
+export function checkHeardSubmission(
+  entries: GlossaryEntry[],
+  term: string,
+  heard: string[],
+): InvalidReason | null {
+  const selfKey = termKey(term);
+  for (const raw of heard) {
+    const key = termKey(raw);
+    if (key === "") continue;
+    if (key === selfKey) continue;
+    for (const entry of entries) {
+      const entryKey = termKey(entry.term);
+      if (entryKey === selfKey) continue;
+      if (entryKey === key) {
+        return { ok: false, reason: `易听成写法「${raw}」与词条「${entry.term}」的术语相同` };
+      }
+    }
+    for (const entry of entries) {
+      const entryKey = termKey(entry.term);
+      if (entryKey === selfKey) continue;
+      if (entryHeard(entry).some((item) => termKey(item) === key)) {
+        return { ok: false, reason: `易听成写法「${raw}」已被词条「${entry.term}」声明` };
+      }
+    }
+  }
+  return null;
 }
 
 export function validateTerm(raw: unknown): Valid<string> | InvalidReason {
@@ -97,6 +172,10 @@ export function normalizeEntry(
     }
   }
 
+  // 易听成写法：读盘时规范化（trim、去重、丢空串与与术语相同的项），违规时整条词条跳过。
+  const heard = normalizeHeard(source.heard, term.value);
+  if (!heard.ok) return heard;
+
   const entry: GlossaryEntry = {
     ...source,
     term: term.value,
@@ -104,6 +183,19 @@ export function normalizeEntry(
     superHot: typeof source.superHot === "boolean" ? source.superHot : false,
     enabled: typeof source.enabled === "boolean" ? source.enabled : true,
   };
+  // heard / note 只在原始条目里有这个字段时才写回，旧文件与只填了基本字段的词条不会平白多出空字段。
+  if (source.heard === undefined || source.heard === null) delete entry.heard;
+  else entry.heard = heard.value;
+  if (source.note === undefined || source.note === null) {
+    delete entry.note;
+  } else if (typeof source.note === "string") {
+    const note = source.note.trim();
+    if (note === "") delete entry.note;
+    else entry.note = note.length > NOTE_MAX_CHARS ? note.slice(0, NOTE_MAX_CHARS) : note;
+  } else {
+    // note 不是字符串时按空串处理
+    delete entry.note;
+  }
   return { ok: true, value: { entry, repairedWeight } };
 }
 
@@ -254,10 +346,8 @@ function ensureDataDirs(file: string): void {
   fs.mkdirSync(path.join(dir, "logs"), { recursive: true });
 }
 
-/** 写临时文件 → fsync → 原子改名。调用方负责先读最新内容再合并。 */
-export function writeGlossaryAtomic(entries: unknown[], file: string = GLOSSARY_FILE): void {
-  ensureDataDirs(file);
-  const payload = `${JSON.stringify({ version: 1, entries }, null, 2)}\n`;
+/** 写临时文件 → fsync → 原子改名。目录由调用方保证存在（术语库与候选文件共用）。 */
+export function writeTextAtomic(file: string, payload: string): void {
   const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
   const fd = fs.openSync(tmp, "w");
   try {
@@ -295,6 +385,12 @@ export function writeGlossaryAtomic(entries: unknown[], file: string = GLOSSARY_
   } catch {
     /* ignore */
   }
+}
+
+/** 写临时文件 → fsync → 原子改名。调用方负责先读最新内容再合并。 */
+export function writeGlossaryAtomic(entries: unknown[], file: string = GLOSSARY_FILE): void {
+  ensureDataDirs(file);
+  writeTextAtomic(file, `${JSON.stringify({ version: 1, entries }, null, 2)}\n`);
 }
 
 export type Mutator = (current: GlossaryEntry[]) => GlossaryEntry[];
@@ -443,11 +539,24 @@ export function mutateGlossary(mutator: Mutator, file: string = GLOSSARY_FILE): 
   return chained;
 }
 
-export function addEntry(entries: GlossaryEntry[], term: string, weight: number = DEFAULT_WEIGHT, superHot: boolean = false): GlossaryEntry[] {
-  return [...entries, { term: term.trim(), weight, superHot, enabled: true }];
+export type NewEntryExtras = { heard?: string[]; note?: string };
+
+export function addEntry(
+  entries: GlossaryEntry[],
+  term: string,
+  weight: number = DEFAULT_WEIGHT,
+  superHot: boolean = false,
+  extras: NewEntryExtras = {},
+): GlossaryEntry[] {
+  const entry: GlossaryEntry = { term: term.trim(), weight, superHot, enabled: true };
+  const heard = entryHeard(extras);
+  if (heard.length > 0) entry.heard = [...heard];
+  const note = typeof extras.note === "string" ? extras.note.trim() : "";
+  if (note !== "") entry.note = note;
+  return [...entries, entry];
 }
 
-export type Patch = { weight?: number; superHot?: boolean; enabled?: boolean };
+export type Patch = { weight?: number; superHot?: boolean; enabled?: boolean; heard?: string[]; note?: string };
 
 export function patchEntry(entries: GlossaryEntry[], term: string, patch: Patch): GlossaryEntry[] {
   const key = termKey(term);
@@ -457,6 +566,16 @@ export function patchEntry(entries: GlossaryEntry[], term: string, patch: Patch)
     if (patch.weight !== undefined) next.weight = patch.weight;
     if (patch.superHot !== undefined) next.superHot = patch.superHot;
     if (patch.enabled !== undefined) next.enabled = patch.enabled;
+    // 空数组与空串表示清掉这个字段，别在文件里留一堆空值。
+    if (patch.heard !== undefined) {
+      if (patch.heard.length > 0) next.heard = [...patch.heard];
+      else delete next.heard;
+    }
+    if (patch.note !== undefined) {
+      const note = patch.note.trim();
+      if (note === "") delete next.note;
+      else next.note = note;
+    }
     return next;
   });
 }

@@ -98,6 +98,38 @@ export class StatusState {
 
 export type LogRecord = Record<string, unknown>;
 
+export type SuggestLogFields = {
+  model: string;
+  upstreamMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  /** 本次通过校验的候选条数。 */
+  candidates: number;
+  /** 合并进候选文件的条数。 */
+  merged: number;
+  /** 失败时的状态码或本地错误码，取值含 skipped_busy、timeout、bad_json、empty、aborted、network。 */
+  errorCode: string | null;
+  errorSummary: string | null;
+  upstream: string;
+};
+
+/** 候选提取单独写一行日志，不与转写日志混在一起；不记转写文本与候选内容。 */
+export function suggestLogRecord(ts: Date, fields: SuggestLogFields): LogRecord {
+  return {
+    ts: ts.toISOString(),
+    event: "suggest",
+    model: fields.model,
+    upstreamMs: fields.upstreamMs,
+    inputTokens: fields.inputTokens,
+    outputTokens: fields.outputTokens,
+    candidates: fields.candidates,
+    merged: fields.merged,
+    errorCode: fields.errorCode,
+    errorSummary: fields.errorSummary === null ? null : redactSummary(fields.errorSummary),
+    upstream: fields.upstream,
+  };
+}
+
 /** 追加一行 JSON 日志。超过 5MB 先把旧文件重命名成 .1。失败只吞掉并返回 false，不影响转写。 */
 export function appendLogLine(record: LogRecord, logFile: string = LOG_FILE, maxBytes: number = LOG_MAX_BYTES): boolean {
   try {

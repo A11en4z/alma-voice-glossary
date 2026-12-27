@@ -32,6 +32,8 @@ import {
   UPSTREAM_TIMEOUT_MS,
 } from "./constants.ts";
 import { backupCorruptGlossary, buildVocabulary, readGlossary } from "./glossary.ts";
+import { applyHeardFix, buildHeardFixRules } from "./heard-fix.ts";
+import type { HeardFixPlan } from "./heard-fix.ts";
 import { appendLogLine, redactSummary } from "./state.ts";
 import type { StatusState } from "./state.ts";
 import {
@@ -213,12 +215,23 @@ export type RuntimeInfo = {
   apiKey: string | null;
   upstreamUrl: string;
   upstreamLabel: UpstreamLabel;
+  /** 「用易听成写法纠正转写文本」开关。关掉后不做替换。 */
+  heardFixEnabled: boolean;
+};
+
+/** 响应写出之后交给编排层的转写结果（只在进程内传递，不落盘、不进日志）。 */
+export type TranscribedInfo = {
+  text: string;
+  tier: "enhanced" | "fallback";
+  language: string;
 };
 
 export type ServerDeps = {
   state: StatusState;
   runtime: () => RuntimeInfo;
   onStateChange?: () => void;
+  /** 响应写出之后回调（候选词提取的触发点）；回调里的异常全部吞掉，不影响已经写出的响应。 */
+  onTranscribed?: (info: TranscribedInfo) => void;
   glossaryFile?: string;
   logFile?: string;
   fetchImpl?: typeof fetch;
@@ -564,6 +577,8 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
     let vocabulary: Record<string, number> | null = null;
     let hotwords = 0;
     let superHotwords = 0;
+    // 易听成写法纠正规则：读盘之后构建一次，只取启用词条；开关关闭时不构建。
+    let fixPlan: HeardFixPlan | null = null;
     if (!glossary.ok) {
       const backup = backupCorruptGlossary(glossaryFile, now());
       state.onGlossaryCorrupt(STATUS_TEXT_GLOSSARY_CORRUPT);
@@ -580,9 +595,11 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
       vocabulary = built.vocabulary ?? null;
       hotwords = built.hotwords;
       superHotwords = built.superHotwords;
+      if (runtime.heardFixEnabled) fixPlan = buildHeardFixRules(glossary.entries);
     }
 
     // hotwords / superHotwords 记本次请求按术语库生成并注入主链路的数量；降级链路本身不带热词。
+    // fixed 记本次易听成写法替换次数，不记文本。
     const baseLog = (): LogRecord => ({
       ts: startedAt.toISOString(),
       audioMs,
@@ -590,6 +607,7 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
       tier: "none" as "none" | "enhanced" | "fallback",
       hotwords,
       superHotwords,
+      fixed: 0,
       localMs: 0,
       upstreamMs: 0,
       inputTokens: null as number | null,
@@ -690,6 +708,9 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
         tier: "enhanced" | "fallback",
         usage: UsageInfo | null,
       ) => {
+        // 易听成写法纠正：文本 trim 之后、写响应之前做一次，主链路与降级链路都走这一步。
+        const fixedText = fixPlan ? applyHeardFix(text, fixPlan) : { text, fixed: 0 };
+        const finalText = fixedText.text;
         state.onTranscribeSuccess(tier);
         notifyState();
         // hotwords / superHotwords 记的是「这次成功响应对应的请求里实际带了多少热词」：
@@ -699,6 +720,7 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
           ...baseLog(),
           hotwords: injected ? hotwords : 0,
           superHotwords: injected ? superHotwords : 0,
+          fixed: fixedText.fixed,
           model: tier === "enhanced" ? MODEL_PRIMARY : MODEL_FALLBACK,
           tier,
           localMs: Date.now() - startMs,
@@ -709,7 +731,19 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
           audioTokens: usage?.audioTokens ?? null,
           degraded: tier === "fallback",
         });
-        sendJson(res, 200, { text, language: languageValue });
+        // 候选词提取在响应写出之后触发，不在响应路径上等待模型；回调异常全部吞掉。
+        const notifyTranscribed = () => {
+          try {
+            deps.onTranscribed?.({ text: finalText, tier, language: languageValue });
+          } catch (error) {
+            try {
+              deps.log?.(`转写后回调异常：${redactSummary(describeError(error))}`);
+            } catch {
+              /* ignore */
+            }
+          }
+        };
+        sendJson(res, 200, { text: finalText, language: languageValue }, { onSent: notifyTranscribed });
       };
 
       const respondFailure = (

@@ -8,3 +8,6 @@ import "./server.test.ts";
 import "./settings-bridge.test.ts";
 import "./server-pipeline.test.ts";
 import "./main.test.ts";
+import "./heard-fix.test.ts";
+import "./candidates.test.ts";
+import "./suggest.test.ts";
