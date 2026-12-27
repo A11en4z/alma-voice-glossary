@@ -31,6 +31,7 @@ Update this after major decisions, completed phases, or bugs that future agents 
 - 2026-12-27 （复审 round 2 修复 N2）`EnableOutcome` 增第四档 `kept-stopped`：端口占用且原本启用、回滚又恢复不了时本地服务根本没起来，通知写「本地服务未在监听」而不是「本地服务继续运行」。
 - 2026-12-27 （复审 round 2 处理 N3）同名违规条目按「不删别人写的东西」原样留盘；面板删除合法词条后用 `countInvalidSameTerm` 数出仍留在文件里的同名违规条目，反馈里如实写「另有 N 条同名条目因违规被读盘跳过，原样留在文件里」。
 - 2026-12-27 （启动竞态修复）Alma 重启时先把插件激活链跑起来、后才让 HTTP API 监听（`server.mjs` 里 `activateEnabledPlugins()` 是后台链，与 API `listen` 并发，激活链串行 await 每个插件），所以 `activate` 里第一次 `GET /api/settings` 会命中 ECONNREFUSED，插件此前会永久停在「错误：读不到 Alma 设置」、`featureEnabled=true` 时也不监听端口。现在 `activate` 读设置有界重试（`STARTUP_SETTINGS_WAIT_MS=3000`、间隔 200ms、单次超时 ≤1000ms），仍未读到就保持错误态并交给后台复查（每 2 秒一次、最多 15 次，`dispose` 与用户手动启停时清掉）；复查读到设置后走同一套 `applyStartupSettings`。正常路径（第一次就读到）行为不变。
+- 2026-12-27 （面板配色）`plugin/panel.html` 不再把 `--alma-accent` 当大面积背景（用户的自定义主题里它是亮绿 `#32ff7d`，满屏绿按钮很吵）。配色口径：按钮默认透明底 + `--alma-border` 细边框、hover 用 `--alma-muted` / `--alma-muted-foreground`；只有 `button.primary`（启用增强）用 `--alma-primary` 填充；`button.danger` 透明底 + `--alma-destructive` 文字、hover 才露出 destructive 边框与淡底；状态胶囊中性底 + `--alma-muted-foreground` 文字，靠 `#status[data-kind]`（`enhanced`=primary 文字、`error`=destructive、`fallback`/`off` 中性）区分；`.banner` / `.feedback.err` 用 destructive 淡底。只用文档化的 10 个 `--alma-*` 变量，淡底用 `color-mix` 并带前置 `transparent` 回退。
 - 2026-12-27 事件：本轮开始时 Alma 并非「未改动」状态——插件已装且启用，私有设置 `featureEnabled=true`、全局设置指向 23901、状态栏「术语库增强」，且有外部操作在并发执行 `voice-glossary.enable` / `disable`（日志里有 03:30:28Z 与 03:31:48Z 两条 `enableCheck`）。本轮没有发起真实计费转写。
 
 ## AI / Tooling Decisions
@@ -59,3 +60,4 @@ Update this after major decisions, completed phases, or bugs that future agents 
 - [x] 独立审查两轮通过（`docs/review-implementation-AlmaVoiceGlossary.md`）：生命周期、设置快照、写盘合并与测试缺口的缺陷全部修复并有回归测试，`node --test tests/` 119 项全绿
 - [x] 运行时验收（`docs/acceptance-AlmaVoiceGlossary.md`）：AC1/AC3/AC5/AC6/AC8/AC11 通过，AC2/AC9/AC10 部分通过，AC4/AC7 未验证（需重启 Alma 带 `ALMA_VOICE_GLOSSARY_UPSTREAM` 或重启时序）；插件已安装、`featureEnabled=false`
 - [x] 启动竞态修复（用户重启 Alma 后状态栏卡在「错误：读不到 Alma 设置」）：`activate` 读设置加有界重试 + 后台复查，`dispose`/手动启停清理定时器；`tests/main.test.ts` 新增 6 项启动竞态回归（API 晚就绪、一直读不到、后台复查补对齐、dispose 后不再复查），`node --test tests/` 125 项全绿
+- [x] 面板配色改成跟随 Alma 主题的中性风格（`plugin/panel.html` 只改 CSS + 给 `#status` 加 `data-kind` 语义属性，未改 id/结构与消息协议）：去掉 `--alma-accent` 大面积背景，主操作留 `--alma-primary`，危险操作 `--alma-destructive` 文字，卡片/胶囊/反馈用中性 `--alma-muted` + `--alma-border`；`node --test tests/` 125 项全绿，refresh 后状态与设置不变
