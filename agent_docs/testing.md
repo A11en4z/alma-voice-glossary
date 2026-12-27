@@ -10,16 +10,19 @@
 
 ## Commands
 
-- All tests: 尚未建立（实现落地后回填）
-- Single test: 尚未建立（实现落地后回填）
-- Typecheck: 尚未建立（实现落地后回填）
-- Lint/format: 尚未建立（实现落地后回填）
-- Build: 尚未建立（Alma 内置 Bun 编译，仓库内没有构建步骤）
+- All tests: `node --test tests/`（Node 24 类型擦除直接导入 `plugin/` 的纯逻辑模块，不依赖 Alma、不联网、不计费；`tests/index.js` 让目录参数在 Node 24 上也能跑）
+- Single test: `node --test tests/glossary.test.ts`（换成其它文件同理）
+- Typecheck: 无单独脚本，TS 由 Alma 内置 Bun 编译校验（加载插件时 `bun build --target node --format esm`）
+- Lint/format: 无单独脚本，仓库没有 eslint / prettier 配置
+- Build: 无（Alma 内置 Bun 编译，仓库内没有构建步骤）
 - Browser/device check: 在 Alma 桌面端打开术语库面板人工核对
 - 服务自检: `curl http://127.0.0.1:23901/healthz`（启用后才监听）
+- 插件安装: `node scripts/install.mjs`（复制 `plugin/` 到 `~/.config/alma/plugins/voice-glossary/`）
 - 插件重载: `curl -fsS -X POST http://127.0.0.1:23001/api/plugins/refresh`
 - 实测 3 结果汇总: `node spikes/spike3/analyze.mjs`、`node spikes/spike3/cost.mjs`（只读本机 `%TEMP%\vg-spike3\`，不联网）
 - 实测 3 探针: `node spikes/spike3/probe.mjs <plan>`（付费，单轮累计上限 25 次，需老板同意）
+
+单测分工：`tests/glossary.test.ts`（词条校验、判重、截断顺序、`vocabulary`、原子写、损坏备份、导入导出）、`tests/upstream.test.ts`（请求体、响应文本提取、语言与 usage、WAV 头与 `audioMs`、脱敏摘要、baseUrl 拼接、端点覆盖）、`tests/state.test.ts`（状态栏四态、日志写入与轮转）、`tests/server.test.ts`（multipart 解析、Bearer、并发信号量）、`tests/settings-bridge.test.ts`（快照与恢复补丁、脏指向、回读校验、密钥读取）、`tests/server-pipeline.test.ts`（回环桩上游跑通主链路、降级、400、401/500、安全检查、空词库与术语库损坏）。
 
 ## What To Test
 

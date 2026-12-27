@@ -1,0 +1,21 @@
+{
+  "id": "voice-glossary",
+  "name": "Alma 语音术语库",
+  "version": "0.1.0",
+  "description": "让 Alma 语音输入按本地术语库正确转写中文专有名词",
+  "author": "A11en4z",
+  "main": "main.ts",
+  "engines": { "alma": ">=0.4.3077" },
+  "type": "ui",
+  "permissions": ["notifications", "settings:write"],
+  "activationEvents": ["onStartup"],
+  "contributes": {
+    "commands": [
+      { "id": "enable", "title": "启用语音术语库增强" },
+      { "id": "disable", "title": "停用语音术语库增强" },
+      { "id": "openPanel", "title": "打开语音术语库面板" },
+      { "id": "import", "title": "导入语音术语库" },
+      { "id": "export", "title": "导出语音术语库" }
+    ]
+  }
+}

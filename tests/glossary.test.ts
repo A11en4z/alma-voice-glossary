@@ -1,0 +1,409 @@
+// 术语库纯逻辑与磁盘行为：词条校验、判重、截断顺序、vocabulary 生成、原子写、损坏备份、导入导出。
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  addEntry,
+  backupCorruptGlossary,
+  buildVocabulary,
+  deleteEntry,
+  exportGlossary,
+  formatExport,
+  mergeImported,
+  mutateGlossary,
+  normalizeEntries,
+  normalizeEntry,
+  parseGlossaryText,
+  parseImportText,
+  patchEntry,
+  readGlossary,
+  termKey,
+  validateTerm,
+  validateWeight,
+  writeGlossaryAtomic,
+} from "../plugin/glossary.ts";
+import type { GlossaryEntry } from "../plugin/glossary.ts";
+
+function tempDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "vg-glossary-test-"));
+}
+
+function entry(term: string, overrides: Partial<GlossaryEntry> = {}): GlossaryEntry {
+  return { term, weight: 4, superHot: false, enabled: true, ...overrides };
+}
+
+// ---------------------------------------------------------------------------
+// 词条校验
+// ---------------------------------------------------------------------------
+
+test("validateTerm：合法术语（中文、ASCII、混合）通过并去首尾空白", () => {
+  assert.deepEqual(validateTerm("  Magpie  "), { ok: true, value: "Magpie" });
+  assert.deepEqual(validateTerm("祺元"), { ok: true, value: "祺元" });
+  assert.deepEqual(validateTerm("Alma 语音"), { ok: true, value: "Alma 语音" });
+  assert.deepEqual(validateTerm("qwen-audio-3.1-asr-flash"), { ok: true, value: "qwen-audio-3.1-asr-flash" });
+});
+
+test("validateTerm：空、非字符串、控制字符、超长与片段过多都被拒绝", () => {
+  assert.equal(validateTerm("").ok, false);
+  assert.equal(validateTerm("   ").ok, false);
+  assert.equal(validateTerm(42).ok, false);
+  assert.equal(validateTerm("a\u0000b").ok, false);
+  assert.equal(validateTerm("a\nb").ok, false);
+  // 含非 ASCII：与 ASCII 字符合计 15 个字符（空格计入）
+  assert.equal(validateTerm("一二三四五六七八九十一二三四五").ok, true);
+  assert.equal(validateTerm("一二三四五六七八九十一二三四五六").ok, false);
+  assert.equal(validateTerm("a b c d e f g").ok, true);
+  assert.equal(validateTerm("a b c d e f g h").ok, false);
+  assert.equal(validateTerm("Alma 语音术语库增强插件的名称").ok, false);
+});
+
+test("validateWeight：1～5 的整数通过，越界、小数与非数字被拒绝", () => {
+  for (const w of [1, 2, 3, 4, 5]) assert.deepEqual(validateWeight(w), { ok: true, value: w });
+  for (const w of [0, 6, -1, 4.5, "4", Number.NaN, null, undefined, 100]) {
+    assert.equal(validateWeight(w).ok, false, `weight ${String(w)} 应被拒绝`);
+  }
+});
+
+test("termKey：去掉首尾空白后只把 ASCII 字母转小写", () => {
+  assert.equal(termKey("  Magpie "), "magpie");
+  assert.equal(termKey("ALMA"), "alma");
+  assert.equal(termKey("祺元"), "祺元");
+  assert.equal(termKey("Alma语音"), "alma语音");
+});
+
+test("normalizeEntry：skip 模式拒绝违规权重，repair 模式改成默认权重并计数", () => {
+  const skip = normalizeEntry({ term: "Magpie", weight: 9 });
+  assert.equal(skip.ok, false);
+  const repair = normalizeEntry({ term: "Magpie", weight: 9 }, "repair");
+  assert.equal(repair.ok, true);
+  assert.equal(repair.ok && repair.value.entry.weight, 4);
+  assert.equal(repair.ok && repair.value.repairedWeight, true);
+
+  const missing = normalizeEntry({ term: "Alma" });
+  assert.equal(missing.ok, true);
+  assert.equal(missing.ok && missing.value.entry.weight, 4);
+  assert.equal(missing.ok && missing.value.entry.superHot, false);
+  assert.equal(missing.ok && missing.value.entry.enabled, true);
+  assert.equal(missing.ok && missing.value.repairedWeight, false);
+});
+
+test("normalizeEntry：保留词条上的未知字段", () => {
+  const result = normalizeEntry({ term: "Magpie", weight: 4, note: "老板的项目", tag: 7 });
+  assert.equal(result.ok, true);
+  assert.equal(result.ok && result.value.entry.note, "老板的项目");
+  assert.equal(result.ok && result.value.entry.tag, 7);
+});
+
+test("normalizeEntries：判重大小写不敏感、保留先出现的一条、统计跳过与修正", () => {
+  const result = normalizeEntries(
+    [
+      { term: "Magpie", weight: 5 },
+      { term: "magpie", weight: 2 },
+      { term: "  MAGPIE ", weight: 1 },
+      { term: "祺元", weight: 4 },
+      { term: "祺元", weight: 4 },
+      { term: "洛柯", weight: 0 },
+      { term: "", weight: 4 },
+      { term: "璇枢", weight: 3 },
+    ],
+    "repair",
+  );
+  assert.equal(result.entries.length, 4);
+  assert.deepEqual(
+    result.entries.map((e) => e.term),
+    ["Magpie", "祺元", "洛柯", "璇枢"],
+  );
+  assert.equal(result.entries[0].weight, 5, "重复术语保留先出现的一条的权重");
+  assert.equal(result.entries[2].weight, 4, "权重违规的那条被改成默认权重");
+  assert.equal(result.skipped, 4);
+  assert.equal(result.repaired, 1, "只有权重违规的那条计入修正");
+  assert.ok(result.reasons.includes("术语重复"));
+});
+
+// ---------------------------------------------------------------------------
+// 截断与 vocabulary 生成
+// ---------------------------------------------------------------------------
+
+test("buildVocabulary：零启用或全停用时 vocabulary 为 undefined", () => {
+  assert.equal(buildVocabulary([]).vocabulary, undefined);
+  const disabled = buildVocabulary([entry("Magpie", { enabled: false }), entry("祺元", { enabled: false, superHot: true })]);
+  assert.equal(disabled.vocabulary, undefined);
+  assert.equal(disabled.hotwords, 0);
+  assert.equal(disabled.superHotwords, 0);
+});
+
+test("buildVocabulary：超级热词权重 50 且排在最前，其余按权重降序、同权重按文件顺序", () => {
+  const built = buildVocabulary([
+    entry("A", { weight: 2 }),
+    entry("B", { weight: 5 }),
+    entry("C", { weight: 5 }),
+    entry("D", { weight: 4 }),
+    entry("E", { weight: 1, superHot: true }),
+  ]);
+  assert.deepEqual(Object.keys(built.vocabulary ?? {}), ["E", "B", "C", "D", "A"]);
+  assert.deepEqual(built.vocabulary, { E: 50, B: 5, C: 5, D: 4, A: 2 });
+  assert.equal(built.hotwords, 5);
+  assert.equal(built.superHotwords, 1);
+  assert.equal(built.truncated, 0);
+});
+
+test("buildVocabulary：停用词条不进入 vocabulary 也不占额度", () => {
+  const built = buildVocabulary([
+    entry("Magpie", { enabled: false, weight: 5 }),
+    entry("Alma", { weight: 3 }),
+    entry("祺元", { enabled: false, superHot: true }),
+  ]);
+  assert.deepEqual(built.vocabulary, { Alma: 3 });
+  assert.equal(built.hotwords, 1);
+  assert.equal(built.superHotwords, 0);
+});
+
+test("buildVocabulary：重复术语只保留先出现的一条", () => {
+  const built = buildVocabulary([entry("Magpie", { weight: 5 }), entry(" magpie ", { weight: 2 })]);
+  assert.deepEqual(built.vocabulary, { Magpie: 5 });
+  assert.equal(built.hotwords, 1);
+});
+
+test("buildVocabulary：超级热词按文件顺序只取前 50 个，其余被丢弃", () => {
+  const entries: GlossaryEntry[] = [];
+  for (let i = 0; i < 60; i += 1) entries.push(entry(`超级${i}`, { superHot: true, weight: 4 }));
+  const built = buildVocabulary(entries);
+  const keys = Object.keys(built.vocabulary ?? {});
+  assert.equal(keys.length, 50);
+  assert.equal(built.superHotwords, 50);
+  assert.equal(keys[0], "超级0");
+  assert.equal(keys[49], "超级49");
+  assert.equal(keys.includes("超级50"), false);
+  assert.ok(Object.values(built.vocabulary ?? {}).every((w) => w === 50));
+  assert.equal(built.truncated, 10);
+});
+
+test("buildVocabulary：总热词上限 2000，超级热词优先占位，权重低的先被截断", () => {
+  const entries: GlossaryEntry[] = [];
+  for (let i = 0; i < 60; i += 1) entries.push(entry(`超级${i}`, { superHot: true }));
+  for (let i = 0; i < 2040; i += 1) entries.push(entry(`普通${i}`, { weight: 4 }));
+  // 一个权重 1 的词条排在最后，应先被截断
+  entries.push(entry("低权重", { weight: 1 }));
+
+  const built = buildVocabulary(entries);
+  const keys = Object.keys(built.vocabulary ?? {});
+  assert.equal(keys.length, 2000);
+  const fiftyCount = Object.values(built.vocabulary ?? {}).filter((w) => w === 50).length;
+  assert.equal(fiftyCount, 50);
+  assert.equal(built.superHotwords, 50);
+  assert.equal(built.hotwords, 2000);
+  assert.equal(keys.includes("低权重"), false, "权重 1 的词条应被截断");
+  assert.equal(keys.includes("普通1949"), true, "第 1950 个普通词条是最后保留的一个");
+  assert.equal(keys.includes("普通1950"), false);
+  assert.equal(built.truncated, 60 + 2040 + 1 - 2000);
+});
+
+// ---------------------------------------------------------------------------
+// 读盘、写盘、损坏备份
+// ---------------------------------------------------------------------------
+
+test("parseGlossaryText：合法结构与未知字段，version 或结构不符按损坏处理", () => {
+  const ok = parseGlossaryText(
+    JSON.stringify({
+      version: 1,
+      entries: [{ term: "Magpie", weight: 4, superHot: true, enabled: true, note: "保留我" }],
+    }),
+  );
+  assert.equal(ok.ok, true);
+  assert.equal(ok.ok && ok.entries[0].note, "保留我");
+  assert.equal(ok.ok && ok.entries[0].superHot, true);
+
+  assert.equal(parseGlossaryText("{ not json").ok, false);
+  assert.equal(parseGlossaryText("[]").ok, false);
+  assert.equal(parseGlossaryText(JSON.stringify({ version: 2, entries: [] })).ok, false);
+  assert.equal(parseGlossaryText(JSON.stringify({ version: 1, entries: {} })).ok, false);
+});
+
+test("readGlossary：文件不存在视为空词库，不报错", () => {
+  const dir = tempDir();
+  try {
+    const result = readGlossary(path.join(dir, "glossary.json"));
+    assert.equal(result.ok, true);
+    assert.equal(result.ok && result.exists, false);
+    assert.deepEqual(result.ok && result.entries, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("writeGlossaryAtomic + readGlossary：原子写不留临时文件，未知字段原样带回", () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, "glossary.json");
+    writeGlossaryAtomic([entry("Magpie", { note: "外部备注" })], file);
+    const listed = fs.readdirSync(dir).sort();
+    assert.deepEqual(listed, ["exports", "glossary.json", "logs"]);
+    assert.deepEqual(fs.readdirSync(dir).filter((name) => name.includes(".tmp-")), [], "原子写不留临时文件");
+    const read = readGlossary(file);
+    assert.equal(read.ok, true);
+    assert.equal(read.ok && read.exists, true);
+    assert.equal(read.ok && (read.entries[0] as Record<string, unknown>).note, "外部备注");
+    assert.ok(fs.existsSync(path.join(dir, "exports")));
+    assert.ok(fs.existsSync(path.join(dir, "logs")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mutateGlossary：以磁盘最新内容为基合并，外部编辑的改动不被抹掉", async () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, "glossary.json");
+    writeGlossaryAtomic([entry("Magpie")], file);
+    // 模拟外部编辑器新增一条并改了备注
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ version: 1, entries: [entry("Magpie", { weight: 5 }), entry("外部新增", { note: "外部" })] }),
+      "utf-8",
+    );
+    await mutateGlossary((current) => addEntry(current, "Alma", 3), file);
+    const after = readGlossary(file);
+    assert.equal(after.ok, true);
+    const terms = after.ok ? after.entries.map((e) => e.term) : [];
+    assert.deepEqual(terms, ["Magpie", "外部新增", "Alma"]);
+    assert.equal(after.ok && after.entries[0].weight, 5, "外部改的权重保留");
+    assert.equal(after.ok && (after.entries[1] as Record<string, unknown>).note, "外部");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mutateGlossary：术语库损坏时拒绝写盘并抛出 glossary_corrupt", async () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, "glossary.json");
+    fs.writeFileSync(file, "{ broken", "utf-8");
+    await assert.rejects(
+      () => mutateGlossary((current) => addEntry(current, "Magpie"), file),
+      (error: any) => error?.code === "glossary_corrupt",
+    );
+    assert.equal(fs.readFileSync(file, "utf-8"), "{ broken", "损坏文件不被改写");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("backupCorruptGlossary：复制成 glossary.corrupt-<时间戳>.json，同一份内容只备份一次", () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, "glossary.json");
+    fs.writeFileSync(file, "{ broken", "utf-8");
+    const now = new Date("2026-12-27T03:04:05.000Z");
+    const first = backupCorruptGlossary(file, now);
+    assert.ok(first && first.includes("glossary.corrupt-20261227T030405Z.json"));
+    const second = backupCorruptGlossary(file, now);
+    assert.equal(second, null, "同一份内容不重复备份");
+    const backups = fs.readdirSync(dir).filter((name) => name.startsWith("glossary.corrupt-"));
+    assert.equal(backups.length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("addEntry / patchEntry / deleteEntry：按术语大小写不敏感匹配", () => {
+  let entries: GlossaryEntry[] = [];
+  entries = addEntry(entries, "  Magpie ", 5, true);
+  entries = addEntry(entries, "Alma");
+  assert.equal(entries[0].term, "Magpie");
+  assert.equal(entries[0].superHot, true);
+  assert.equal(entries[1].weight, 4);
+
+  entries = patchEntry(entries, "magpie", { weight: 2, enabled: false });
+  assert.equal(entries[0].weight, 2);
+  assert.equal(entries[0].enabled, false);
+  assert.equal(entries[0].superHot, true, "未指定的字段保持不变");
+
+  entries = deleteEntry(entries, "ALMA");
+  assert.deepEqual(
+    entries.map((e) => e.term),
+    ["Magpie"],
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 导入与导出
+// ---------------------------------------------------------------------------
+
+test("parseImportText：每行一个词的纯文本，默认权重 4、启用、超级热词关", () => {
+  const result = parseImportText("# 注释行\nMagpie\n\n祺元\n 洛柯 \n");
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(
+    result.entries.map((e) => [e.term, e.weight, e.superHot, e.enabled]),
+    [
+      ["Magpie", 4, false, true],
+      ["祺元", 4, false, true],
+      ["洛柯", 4, false, true],
+    ],
+  );
+  assert.equal(result.skipped, 0);
+});
+
+test("parseImportText：JSON 导入修正违规权重并统计跳过，损坏 JSON 整次拒绝", () => {
+  const result = parseImportText(
+    JSON.stringify({
+      version: 1,
+      entries: [
+        { term: "Magpie", weight: 5, superHot: true, enabled: true },
+        { term: "洛柯", weight: 99 },
+        { term: "", weight: 4 },
+        { term: "璇枢", weight: 3, enabled: false },
+      ],
+    }),
+    "repair",
+  );
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.entries.length, 3);
+  assert.equal(result.entries[1].weight, 4);
+  assert.equal(result.repaired, 1);
+  assert.equal(result.skipped, 1);
+  assert.equal(result.entries[2].enabled, false);
+
+  assert.equal(parseImportText("{ not json").ok, false);
+  assert.equal(parseImportText(JSON.stringify({ version: 2, entries: [] })).ok, false);
+  assert.equal(parseImportText(JSON.stringify({ version: 1, entries: [] })).ok, false);
+  assert.equal(parseImportText("   \n  ").ok, false);
+});
+
+test("mergeImported：追加合并且不覆盖现有词条，重复项计入去重", () => {
+  const existing = [entry("Magpie", { weight: 5 }), entry("祺元", { superHot: true })];
+  const imported = parseImportText(JSON.stringify({ version: 1, entries: [{ term: "magpie", weight: 1 }, { term: "璇枢" }] }));
+  assert.equal(imported.ok, true);
+  if (!imported.ok) return;
+  const merged = mergeImported(existing, imported.entries);
+  assert.deepEqual(
+    merged.entries.map((e) => e.term),
+    ["Magpie", "祺元", "璇枢"],
+  );
+  assert.equal(merged.entries[0].weight, 5, "现有词条不被覆盖");
+  assert.equal(merged.added, 1);
+  assert.equal(merged.deduped, 1);
+});
+
+test("formatExport + exportGlossary：导出 JSON 可原样导入，条目字段一致", () => {
+  const dir = tempDir();
+  try {
+    const entries = [entry("Magpie", { weight: 5 }), entry("祺元", { superHot: true, weight: 3 }), entry("停用词", { enabled: false })];
+    const text = formatExport(entries);
+    const reimport = parseImportText(text);
+    assert.equal(reimport.ok, true);
+    assert.deepEqual(reimport.ok && reimport.entries, entries);
+
+    const target = exportGlossary(entries, new Date("2026-12-27T03:04:05.000Z"), path.join(dir, "exports"));
+    assert.ok(target.endsWith(path.join("exports", "glossary-20261227T030405Z.json")));
+    const roundTrip = parseImportText(fs.readFileSync(target, "utf-8"));
+    assert.equal(roundTrip.ok, true);
+    assert.deepEqual(roundTrip.ok && roundTrip.entries, entries);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

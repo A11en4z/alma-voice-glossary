@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>语音术语库</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px;
+    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    background: var(--alma-background, #1f1f1f);
+    color: var(--alma-foreground, #ececec);
+  }
+  h1 { font-size: 15px; margin: 0 0 6px; }
+  h2 { font-size: 13px; margin: 0; font-weight: 600; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .grow { flex: 1 1 180px; min-width: 0; }
+  .card {
+    border: 1px solid var(--alma-border, #3a3a3a);
+    border-radius: 8px;
+    padding: 10px;
+    margin-top: 10px;
+    background: var(--alma-card, transparent);
+  }
+  .status {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--alma-border, #3a3a3a);
+    background: var(--alma-accent, #2a2a2a);
+    font-size: 12px;
+  }
+  .muted { color: var(--alma-muted-foreground, #9a9a9a); font-size: 12px; }
+  input[type="text"], input:not([type]), select {
+    background: var(--alma-background, #1f1f1f);
+    color: inherit;
+    border: 1px solid var(--alma-border, #3a3a3a);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font: inherit;
+    min-width: 0;
+  }
+  input:focus, select:focus { outline: 1px solid var(--alma-primary, #4f8cff); }
+  button {
+    border: 1px solid var(--alma-border, #3a3a3a);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font: inherit;
+    cursor: pointer;
+    background: var(--alma-accent, #2a2a2a);
+    color: inherit;
+  }
+  button.primary {
+    background: var(--alma-primary, #4f8cff);
+    color: var(--alma-primary-foreground, #ffffff);
+    border-color: transparent;
+  }
+  button.danger { color: var(--alma-destructive, #ff6b6b); }
+  button:disabled { opacity: .5; cursor: default; }
+  button:hover:not(:disabled) { border-color: var(--alma-primary, #4f8cff); }
+  label.check { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .banner {
+    margin-top: 8px;
+    padding: 8px;
+    border-radius: 8px;
+    border: 1px solid var(--alma-destructive, #ff6b6b);
+    color: var(--alma-destructive, #ff6b6b);
+  }
+  .feedback {
+    margin-top: 10px;
+    padding: 8px;
+    border-radius: 8px;
+    border: 1px solid var(--alma-border, #3a3a3a);
+    background: var(--alma-accent, #2a2a2a);
+  }
+  .feedback.err { border-color: var(--alma-destructive, #ff6b6b); color: var(--alma-destructive, #ff6b6b); }
+  .list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; max-height: 45vh; overflow: auto; }
+  .entry {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    border: 1px solid var(--alma-border, #3a3a3a);
+    border-radius: 6px;
+  }
+  .entry .term { flex: 1 1 auto; min-width: 60px; overflow-wrap: anywhere; }
+  .entry.disabled .term { opacity: .5; text-decoration: line-through; }
+  footer { margin-top: 12px; }
+  code { font-family: Consolas, "Courier New", monospace; font-size: 12px; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <h1 class="grow">语音术语库</h1>
+      <span id="status" class="status">加载中…</span>
+    </div>
+    <div class="row" style="margin-top: 8px">
+      <button id="enable" class="primary">启用增强</button>
+      <button id="disable">停用增强</button>
+      <button id="refresh">刷新</button>
+    </div>
+    <div id="banner" class="banner" hidden></div>
+  </header>
+
+  <section class="card">
+    <h2>新增词条</h2>
+    <form id="add-form" class="row" style="margin-top: 8px">
+      <input id="add-term" class="grow" placeholder="术语，例如 Magpie" maxlength="32" autocomplete="off">
+      <select id="add-weight" aria-label="权重"></select>
+      <label class="check"><input type="checkbox" id="add-super"> 超级热词</label>
+      <button type="submit">添加</button>
+    </form>
+    <div class="muted" style="margin-top: 6px">权重 1～5 决定热词强度；超级热词开启后上游权重为 50，单次最多 50 个。</div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <h2 class="grow">词条</h2>
+      <span id="counts" class="muted"></span>
+    </div>
+    <div id="list" class="list"></div>
+    <div id="empty" class="muted" style="margin-top: 8px" hidden>还没有词条。添加后立即生效，下一次语音输入就会带上热词。</div>
+  </section>
+
+  <section class="card">
+    <h2>导入与导出</h2>
+    <div class="row" style="margin-top: 8px">
+      <input id="import-path" class="grow" placeholder="导入文件完整路径（JSON 或每行一个词）" autocomplete="off">
+      <button id="import">导入</button>
+      <button id="export">导出</button>
+    </div>
+    <div class="muted" style="margin-top: 6px">导入是追加合并，不覆盖现有词条；重复术语保留先出现的一条。导出写到数据目录的 exports/ 下。</div>
+  </section>
+
+  <div id="feedback" class="feedback" hidden></div>
+
+  <footer class="muted">
+    <div>数据目录：<code id="data-dir">—</code></div>
+    <div>日志：<code id="log-file">—</code></div>
+    <div style="margin-top: 4px">识别通道由启用命令切换。如果语音一直报错，可在 Alma 设置 → 语音里把识别通道手动切回 dashscope，再回来重新启用。</div>
+  </footer>
+
+<script>
+(function () {
+  var host = typeof alma !== "undefined" ? alma : { postMessage: function () {}, onMessage: function () {} };
+  var $ = function (id) { return document.getElementById(id); };
+  var entries = [];
+  var limits = { maxEntries: 500, maxHotwords: 2000, maxSuperHotwords: 50, weights: [1, 5], defaultWeight: 4 };
+  var feedbackTimer = null;
+
+  function weightRange() {
+    var w = limits && limits.weights && limits.weights.length === 2 ? limits.weights : [1, 5];
+    return [Number(w[0]) || 1, Number(w[1]) || 5];
+  }
+
+  function fillWeights(select, value) {
+    if (!select.options.length) {
+      var range = weightRange();
+      for (var w = range[0]; w <= range[1]; w += 1) {
+        var option = document.createElement("option");
+        option.value = String(w);
+        option.textContent = "权重 " + w;
+        select.appendChild(option);
+      }
+    }
+    select.value = String(value);
+  }
+
+  function showFeedback(ok, text) {
+    var box = $("feedback");
+    box.textContent = text || "";
+    box.className = ok ? "feedback" : "feedback err";
+    box.hidden = !text;
+    if (feedbackTimer) clearTimeout(feedbackTimer);
+    if (ok && text) {
+      feedbackTimer = setTimeout(function () { box.hidden = true; }, 4000);
+    }
+  }
+
+  function entryRow(entry) {
+    var row = document.createElement("div");
+    row.className = "entry" + (entry.enabled ? "" : " disabled");
+
+    var term = document.createElement("span");
+    term.className = "term";
+    term.textContent = entry.term;
+    row.appendChild(term);
+
+    var weight = document.createElement("select");
+    weight.setAttribute("aria-label", "权重");
+    fillWeights(weight, entry.weight);
+    weight.addEventListener("change", function () {
+      host.postMessage({ type: "update", term: entry.term, weight: Number(weight.value) });
+    });
+    row.appendChild(weight);
+
+    var superLabel = document.createElement("label");
+    superLabel.className = "check";
+    var superBox = document.createElement("input");
+    superBox.type = "checkbox";
+    superBox.checked = entry.superHot === true;
+    superBox.addEventListener("change", function () {
+      host.postMessage({ type: "update", term: entry.term, superHot: superBox.checked });
+    });
+    superLabel.appendChild(superBox);
+    superLabel.appendChild(document.createTextNode("超级"));
+    row.appendChild(superLabel);
+
+    var enabledLabel = document.createElement("label");
+    enabledLabel.className = "check";
+    var enabledBox = document.createElement("input");
+    enabledBox.type = "checkbox";
+    enabledBox.checked = entry.enabled === true;
+    enabledBox.addEventListener("change", function () {
+      host.postMessage({ type: "update", term: entry.term, enabled: enabledBox.checked });
+    });
+    enabledLabel.appendChild(enabledBox);
+    enabledLabel.appendChild(document.createTextNode("启用"));
+    row.appendChild(enabledLabel);
+
+    var remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "danger";
+    remove.textContent = "删除";
+    remove.addEventListener("click", function () {
+      host.postMessage({ type: "remove", term: entry.term });
+    });
+    row.appendChild(remove);
+
+    return row;
+  }
+
+  function renderState(state) {
+    limits = state.limits || limits;
+    var status = state.status || {};
+    $("status").textContent = status.text || "";
+    $("status").title = status.tooltip || "";
+
+    var banner = $("banner");
+    var glossary = state.glossary || {};
+    if (glossary.state === "corrupt") {
+      banner.textContent = "术语库文件损坏：" + (glossary.reason || "格式不符") + "。请修复 glossary.json，损坏的原文件已备份；修复前面板拒绝写盘。";
+      banner.hidden = false;
+    } else if (state.status && state.status.kind === "error") {
+      banner.textContent = "当前状态：" + (status.text || "") + "。可在 Alma 设置 → 语音里把识别通道切回 dashscope 手动恢复。";
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+      banner.textContent = "";
+    }
+
+    $("enable").disabled = false;
+    $("disable").disabled = false;
+    $("enable").textContent = state.featureEnabled ? "重新对齐启用" : "启用增强";
+    $("data-dir").textContent = state.dataDir || "—";
+    $("log-file").textContent = state.logFile || "—";
+
+    entries = glossary.state === "ok" && Array.isArray(glossary.entries) ? glossary.entries : [];
+    var list = $("list");
+    list.replaceChildren();
+    for (var i = 0; i < entries.length; i += 1) list.appendChild(entryRow(entries[i]));
+    $("empty").hidden = entries.length !== 0;
+
+    var parts = [];
+    if (glossary.state === "ok") {
+      parts.push("共 " + glossary.total + " 条");
+      parts.push("本次热词 " + (glossary.hotwords || 0) + " / " + (state.limits ? state.limits.maxHotwords : 2000));
+      parts.push("超级热词 " + (glossary.superHotwords || 0) + " / " + (state.limits ? state.limits.maxSuperHotwords : 50));
+      if (glossary.dropped > 0) parts.push("超出上限被截断 " + glossary.dropped + " 条");
+      if (glossary.skipped > 0) parts.push("跳过无效词条 " + glossary.skipped + " 条");
+      if (glossary.total > glossary.shown) parts.push("面板只显示前 " + glossary.shown + " 条，其余请用外部编辑器改文件");
+    }
+    $("counts").textContent = parts.join(" · ");
+  }
+
+  host.onMessage(function (message) {
+    if (!message || typeof message !== "object") return;
+    if (message.type === "feedback") {
+      showFeedback(message.ok === true, message.text || "");
+      return;
+    }
+    if (message.type === "state") renderState(message);
+  });
+
+  $("add-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var input = $("add-term");
+    var term = input.value.trim();
+    if (!term) {
+      showFeedback(false, "请先填写术语");
+      return;
+    }
+    host.postMessage({
+      type: "add",
+      term: term,
+      weight: Number($("add-weight").value) || limits.defaultWeight || 4,
+      superHot: $("add-super").checked
+    });
+    input.value = "";
+    $("add-super").checked = false;
+    input.focus();
+  });
+
+  $("enable").addEventListener("click", function () { host.postMessage({ type: "enable" }); });
+  $("disable").addEventListener("click", function () { host.postMessage({ type: "disable" }); });
+  $("refresh").addEventListener("click", function () { host.postMessage({ type: "refresh" }); });
+
+  $("import").addEventListener("click", function () {
+    var path = $("import-path").value.trim();
+    if (!path) {
+      showFeedback(false, "请填写导入文件的完整路径");
+      return;
+    }
+    host.postMessage({ type: "import", path: path });
+  });
+  $("export").addEventListener("click", function () { host.postMessage({ type: "export" }); });
+
+  fillWeights($("add-weight"), limits.defaultWeight || 4);
+  host.postMessage({ type: "ready" });
+})();
+</script>
+</body>
+</html>

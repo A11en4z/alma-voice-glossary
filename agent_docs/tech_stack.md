@@ -15,12 +15,12 @@ Last verified: 2026-12
 
 ## Commands
 
-- Setup: 尚未建立（插件目录与数据目录由实现创建，实现落地后回填）
+- Setup: `node scripts/install.mjs`（把 `plugin/` 复制到 `~/.config/alma/plugins/voice-glossary/`，随后 `POST /api/plugins/refresh`；数据目录 `~/.config/alma/voice-glossary/` 由插件首次写入时创建）
 - Dev: `curl -fsS -X POST http://127.0.0.1:23001/api/plugins/refresh`
-- Test: 尚未建立（实现落地后回填）
-- Typecheck: 尚未建立（实现落地后回填）
-- Lint/format: 尚未建立（实现落地后回填）
-- Build: 尚未建立（Alma 内置 Bun 编译，仓库内没有构建步骤）
+- Test: `node --test tests/`（Node 24 类型擦除直接跑 `.ts`；单个文件 `node --test tests/glossary.test.ts`）
+- Typecheck: 无单独脚本，TS 由 Alma 内置 Bun 编译校验（`bun build --target node --format esm`）
+- Lint/format: 无单独脚本，仓库没有 eslint / prettier 配置
+- Build: 无（Alma 内置 Bun 编译，仓库内没有构建步骤）
 - Browser/device check: 在 Alma 桌面端打开术语库面板人工核对；面板不能脱离桌面端单独预览
 
 ## AI Runtime
