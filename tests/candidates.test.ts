@@ -20,9 +20,11 @@ import {
   readDismissed,
   removeCandidatesByName,
   sanitizeCandidateHeard,
+  selectPanelCandidates,
   writeCandidatesAtomic,
 } from "../plugin/candidates.ts";
 import type { Candidate } from "../plugin/candidates.ts";
+import { CANDIDATE_MIN_COUNT } from "../plugin/constants.ts";
 import type { GlossaryEntry } from "../plugin/glossary.ts";
 
 function tempDir(): string {
@@ -101,6 +103,69 @@ test("mergeCandidates：总数超过上限时淘汰 lastSeen 最旧的一条（A
   );
   assert.equal(result.evicted, 1);
   assert.equal(result.merged, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 面板达标过滤与排序（v2.1）
+// ---------------------------------------------------------------------------
+
+test("selectPanelCandidates：只留 count >= 3 或 heard 非空的候选，没达标的算进 pending（AC14/AC17）", () => {
+  const entries = [
+    candidate("出现一次的", { count: 1 }),
+    candidate("出现两次的", { count: 2 }),
+    candidate("出现三次的", { count: 3 }),
+    candidate("带错写的", { count: 1, heard: ["和信接口"] }),
+  ];
+  const selected = selectPanelCandidates(entries, CANDIDATE_MIN_COUNT);
+  assert.deepEqual(
+    selected.entries.map((item) => item.name),
+    ["带错写的", "出现三次的"],
+    "heard 非空的直通门槛，其余按次数达标",
+  );
+  assert.equal(selected.shown, 2);
+  assert.equal(selected.pending, 2, "没到门槛的候选留在文件里，只是不进面板");
+  assert.equal(entries.length, 4, "过滤不改动原数组");
+  assert.deepEqual(
+    entries.map((item) => item.name),
+    ["出现一次的", "出现两次的", "出现三次的", "带错写的"],
+  );
+});
+
+test("selectPanelCandidates：排序是 heard 非空的在前、再按次数降序、次数相同按名字（AC17）", () => {
+  const entries = [
+    candidate("zebra", { count: 5 }),
+    candidate("alpha", { count: 5 }),
+    candidate("beta", { count: 9 }),
+    candidate("带错写甲", { count: 1, heard: ["错写"] }),
+    candidate("带错写乙", { count: 3, heard: ["错写二"] }),
+  ];
+  const selected = selectPanelCandidates(entries, 3);
+  assert.deepEqual(
+    selected.entries.map((item) => item.name),
+    ["带错写乙", "带错写甲", "beta", "alpha", "zebra"],
+    "heard 在前（同带 heard 时按次数降序），其余按次数降序、次数相同按 termKey 升序",
+  );
+  assert.equal(selected.pending, 0);
+
+  // 门槛可传：minCount 变大后只有 heard 的候选还留着
+  const strict = selectPanelCandidates(entries, 10);
+  assert.deepEqual(
+    strict.entries.map((item) => item.name),
+    ["带错写乙", "带错写甲"],
+  );
+  assert.equal(strict.pending, 3);
+});
+
+test("selectPanelCandidates：默认门槛是 CANDIDATE_MIN_COUNT（3），空列表返回空", () => {
+  assert.equal(CANDIDATE_MIN_COUNT, 3);
+  const selected = selectPanelCandidates([candidate("差一次", { count: 2 }), candidate("刚好", { count: 3 })]);
+  assert.deepEqual(
+    selected.entries.map((item) => item.name),
+    ["刚好"],
+  );
+  assert.equal(selected.shown, 1);
+  assert.equal(selected.pending, 1);
+  assert.deepEqual(selectPanelCandidates([]), { entries: [], shown: 0, pending: 0 });
 });
 
 // ---------------------------------------------------------------------------

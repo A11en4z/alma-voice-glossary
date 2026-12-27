@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   CANDIDATES_FILE,
   CANDIDATES_MAX,
+  CANDIDATE_MIN_COUNT,
   DEFAULT_WEIGHT,
   DISMISSED_FILE,
   HEARD_MAX_PER_TERM,
@@ -210,6 +211,36 @@ export function mergeCandidates(
     evicted += 1;
   }
   return { entries: out, merged, added, updated, evicted };
+}
+
+/**
+ * 面板达标过滤与排序：只保留 `count >= minCount` 或 `heard` 非空（只可能是词库术语的错写）的候选。
+ * 排序是 `heard` 非空的在前，再按 `count` 降序，再按 `termKey(name)` 升序。
+ * 返回达标条目、达标条数与未达标条数；没达标的候选留在候选文件里累加次数，这里只是不返回。
+ */
+export type PanelCandidates = { entries: Candidate[]; shown: number; pending: number };
+
+export function selectPanelCandidates(entries: Candidate[], minCount: number = CANDIDATE_MIN_COUNT): PanelCandidates {
+  const passed: Candidate[] = [];
+  let pending = 0;
+  for (const candidate of entries) {
+    const hasHeard = Array.isArray(candidate.heard) && candidate.heard.length > 0;
+    if (hasHeard || candidate.count >= minCount) passed.push(candidate);
+    else pending += 1;
+  }
+  passed.sort(comparePanelCandidates);
+  return { entries: passed, shown: passed.length, pending };
+}
+
+function comparePanelCandidates(a: Candidate, b: Candidate): number {
+  const aHeard = a.heard.length > 0 ? 0 : 1;
+  const bHeard = b.heard.length > 0 ? 0 : 1;
+  if (aHeard !== bHeard) return aHeard - bHeard;
+  if (a.count !== b.count) return b.count - a.count;
+  const aKey = termKey(a.name);
+  const bKey = termKey(b.name);
+  if (aKey === bKey) return 0;
+  return aKey < bKey ? -1 : 1;
 }
 
 let candidateQueue: Promise<unknown> = Promise.resolve();

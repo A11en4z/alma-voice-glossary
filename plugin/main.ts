@@ -7,6 +7,7 @@ import path from "node:path";
 
 import {
   ALMA_BASE_URL,
+  CANDIDATE_MIN_COUNT,
   CANDIDATES_FILE,
   CANDIDATES_MAX,
   DATA_DIR,
@@ -56,6 +57,7 @@ import {
   mutateCandidates,
   readDismissed,
   removeCandidatesByName,
+  selectPanelCandidates,
 } from "./candidates.ts";
 import type { Candidate } from "./candidates.ts";
 import {
@@ -754,7 +756,13 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         return;
       }
       const dismissed = readDismissed(dismissedFile);
-      const items = validateSuggestItems(parsed.items, { existing: entries, dismissed, max: SUGGEST_MAX_PER_RUN });
+      // text 是发给模型的那一段（同样截断到 2000 字符）：name 与 heard 都要在这段文本里出现。
+      const items = validateSuggestItems(parsed.items, {
+        text: info.text,
+        existing: entries,
+        dismissed,
+        max: SUGGEST_MAX_PER_RUN,
+      });
       if (items.length === 0) {
         logSuggest({ ...usage, errorCode: "empty" });
         return;
@@ -794,13 +802,17 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
 
   const buildPanelCandidates = () => {
     const loaded = loadCandidates(candidatesFile, now());
+    // 面板只下发达标候选（出现 >= CANDIDATE_MIN_COUNT 次或带错写）；没到门槛的留在文件里累加次数。
+    const selected = selectPanelCandidates(loaded.entries, CANDIDATE_MIN_COUNT);
     return {
       total: loaded.entries.length,
-      shown: Math.min(loaded.entries.length, CANDIDATES_MAX),
+      shown: selected.shown,
+      pending: selected.pending,
+      minCount: CANDIDATE_MIN_COUNT,
       corrupt: loaded.corrupt,
       // 损坏原因给面板横幅用；没损坏时为 null。
       reason: loaded.reason,
-      entries: loaded.entries.slice(0, CANDIDATES_MAX).map((candidate) => ({
+      entries: selected.entries.slice(0, CANDIDATES_MAX).map((candidate) => ({
         name: candidate.name,
         note: candidate.note,
         heard: candidate.heard,

@@ -8,7 +8,7 @@
 ## Commands
 
 - `node scripts/install.mjs` — 把 `plugin/` 下的文件复制到 `~/.config/alma/plugins/voice-glossary/`（已存在则覆盖），并打印 refresh 命令。仓库的 `plugin/` 是唯一事实来源，改完源码要重新跑它再 refresh。
-- `node --test tests/` — 跑全部单测（10 个测试文件 202 项，含 v2 的 `tests/heard-fix.test.ts`、`tests/candidates.test.ts`、`tests/suggest.test.ts`）。Node 24 的类型擦除直接导入 `plugin/` 里的模块，不依赖 Alma、不联网、不计费、不占用 23901、不写 `~/.config/alma/voice-glossary`。单个文件用 `node --test tests/glossary.test.ts`；`tests/index.js` 只是让目录参数在 Node 24 上能跑（Node 24 把 `--test` 的位置参数当 glob）。`tests/main.test.ts` 用假 context 加回环假 `/api/settings` 服务与上游桩覆盖 `main.ts` 的编排层（含启动期 API 未就绪的重试与后台复查、v2 的候选提取与面板候选区）。
+- `node --test tests/` — 跑全部单测（10 个测试文件 208 项，含 v2 的 `tests/heard-fix.test.ts`、`tests/candidates.test.ts`、`tests/suggest.test.ts`）。Node 24 的类型擦除直接导入 `plugin/` 里的模块，不依赖 Alma、不联网、不计费、不占用 23901、不写 `~/.config/alma/voice-glossary`。单个文件用 `node --test tests/glossary.test.ts`；`tests/index.js` 只是让目录参数在 Node 24 上能跑（Node 24 把 `--test` 的位置参数当 glob）。`tests/main.test.ts` 用假 context 加回环假 `/api/settings` 服务与上游桩覆盖 `main.ts` 的编排层（含启动期 API 未就绪的重试与后台复查、v2 的候选提取与面板候选区）。
 - `curl -fsS -X POST http://127.0.0.1:23001/api/plugins/refresh` — 改完插件源码后让 Alma 重新编译并激活插件。插件由 Alma 内置 Bun 编译到 `%APPDATA%\alma\plugin-cache`，改源码不会自动生效；端口取 `ALMA_PORT`，默认 23001。
 - `curl -fsS http://127.0.0.1:23001/api/plugins/voice-glossary` — 查插件状态，`status` 应为 `enabled`、`enabled` 为 true 且没有 `error` 字段；`settings` 里是插件私有设置（`featureEnabled`、快照、本地 token）。
 - `curl -fsS -X POST http://127.0.0.1:23001/api/plugins/execute-command -H 'Content-Type: application/json' -d '{"commandId":"voice-glossary.enable","args":[]}'` — 启用命令，会调一次百炼做连通校验（付费约 0.0003 美元）；把 `commandId` 换成 `voice-glossary.disable`、`voice-glossary.openPanel`、`voice-glossary.import`、`voice-glossary.export` 分别是停用、打开面板、导入、导出。

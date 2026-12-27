@@ -9,7 +9,7 @@ import {
   SUGGEST_TIMEOUT_MS,
   SUGGEST_URL,
 } from "./constants.ts";
-import { clampNote, entryHeard, termKey, validateTerm } from "./glossary.ts";
+import { asciiLower, clampNote, entryHeard, termKey, validateTerm } from "./glossary.ts";
 import type { GlossaryEntry } from "./glossary.ts";
 import { redactSummary } from "./state.ts";
 import { callUpstream, describeError } from "./upstream.ts";
@@ -20,11 +20,14 @@ export type SuggestTerm = { term: string; note: string };
 export type SuggestItem = { name: string; note: string; heard: string[] };
 
 export const SUGGEST_SYSTEM_PROMPT = [
-  "你是一个中文语音转写纠错助手。用户会给你一段语音识别结果，以及用户术语库里已有的术语。",
-  "请找出这段文本里值得加入术语库的专有名词。",
+  "你是一个中文语音识别术语助手。用户会给你一段语音识别结果，以及用户术语库里已有的术语。",
+  "请找出这段文本里因为冷门、不常见、没有术语库就容易识别错的词，作为可以加入术语库的候选。",
+  "只提这类词：专有名词、人名、地名、产品名、项目代号与行业内部术语。",
+  "不要提：常见词、通用技术词、界面常用名词（按钮、页面、列表、看板、图表、清单、弹窗、抽屉、术语库、候选词条、录音、转写这一类）、日常动词与形容词；这段文本里已经写对、不靠术语库也能识别对的词也不要提。",
+  "拿不准就不提，宁可一条都不给。",
   "要求：",
-  "1. 只提专有名词、产品名、项目名、内部术语、被念错的人名与地名；普通词汇不提。",
-  "2. name 是正确写法；heard 只放这段文本里实际出现的错写，没有就给空数组，不要编造。",
+  "1. name 用这段文本里实际出现的写法，必须是这段文本里有的词。",
+  "2. heard 只放这段文本里实际出现、读音或字形与 name 相近的错写；没有就给空数组，不要编造，不要放整句，也不要放包含 name 本身的片段。",
   "3. 已经在术语库里的词不要重复提，除非这段文本里出现了它的错写：这时 name 用术语库里的写法，heard 填这段文本里的错写。",
   "4. note 用几个词说明它是谁或是什么。",
   "5. 最多 5 条，宁缺毋滥；没有合适的就输出空数组。",
@@ -102,6 +105,11 @@ export function extractJsonArray(raw: string): { ok: true; items: unknown[] } | 
 }
 
 export type SuggestValidateOptions = {
+  /**
+   * 发给模型的同一段截断文本（`clampSuggestText` 之后）。`name` 必须在这段文本里出现（词库术语的错写例外），
+   * 候选的 `heard` 每一项也必须在这段文本里出现；空串时非词库术语的候选一律被丢弃。
+   */
+  text?: string;
   /** 现有词条（用于「已在词库不重复提」的判断）。 */
   existing?: Array<{ term: string; heard?: string[] }>;
   /** 已忽略名单。 */
@@ -130,9 +138,12 @@ function sanitizeHeardStrict(raw: unknown, name: string): { ok: true; value: str
 }
 
 /**
- * 校验模型返回的候选：name 必须通过 validateTerm；heard 逐项校验（不合格整条丢弃）、去重、剔除等于 name 的项；
- * 与现有词条术语相同的 name 只有带上词库里还没有的 heard 时才保留（name 用词库里的写法）；
- * 与已忽略名单相同的 name 丢弃；note 非字符串按空串、超过 NOTE_MAX_CHARS 截断；单次最多 max 条。
+ * 校验模型返回的候选（v2.1 收紧口径）：
+ * - `name` 必须通过 validateTerm，且必须出现在这段文本里（`asciiLower` 折叠后做子串包含）——词库术语的错写除外。
+ * - `heard` 不是数组时视为空数组；每项必须通过 validateTerm、去重、剔除含 `name` 本身的项、剔除文本里没出现的项。
+ *   词库里没有的词一律丢掉模型给的 `heard`：插件不知道它的正确写法，模型的断言无从核实。
+ * - `name` 命中现有词条时只有带上词库里还没有的 `heard` 才保留，`name` 用词库写法；否则整条丢弃。
+ * - 与已忽略名单相同的 `name` 丢弃；`note` 非字符串按空串、超过 NOTE_MAX_CHARS 截断；单次最多 max 条。
  * 同一批里两个不同候选共享同一个写法时，先出现的那个声明它，后面的丢掉这一项——
  * 否则两个都进候选，到「加入所选」时才会被跨词条冲突整批拒掉。
  */
@@ -140,6 +151,12 @@ export function validateSuggestItems(raw: unknown[], options: SuggestValidateOpt
   const max = options.max ?? SUGGEST_MAX_PER_RUN;
   const dismissed = options.dismissed ?? [];
   const dismissedKeys = new Set(dismissed.map((item) => termKey(item)));
+  // 与发给模型的文本同一口径（同样截断到 SUGGEST_TEXT_MAX_CHARS）。
+  const foldedText = asciiLower(clampSuggestText(options.text ?? ""));
+  const appearsInText = (value: string): boolean => {
+    const folded = asciiLower(value);
+    return folded !== "" && foldedText.includes(folded);
+  };
   const existingByKey = new Map<string, { term: string; heardKeys: Set<string> }>();
   const existingTermKeys = new Set<string>();
   for (const entry of options.existing ?? []) {
@@ -163,23 +180,30 @@ export function validateSuggestItems(raw: unknown[], options: SuggestValidateOpt
     const source = item as Record<string, unknown>;
     const checked = validateTerm(source.name);
     if (!checked.ok) continue;
-    const heardResult = sanitizeHeardStrict(source.heard, checked.value);
-    if (!heardResult.ok) continue;
-    // 写法与任一现有词条的术语相同：写不进替换规则，这里直接丢掉这一项写法
-    let heard = heardResult.value.filter((heardItem) => !existingTermKeys.has(termKey(heardItem)));
-    // 同一批里先出现的候选已经声明过这个写法：后面的丢掉它，避免两个候选共享同一个写法
-    heard = heard.filter((heardItem) => !claimedHeardKeys.has(termKey(heardItem)));
-
-    let name = checked.value;
+    const name = checked.value;
     const key = termKey(name);
     if (dismissedKeys.has(key)) continue;
-
     const existing = existingByKey.get(key);
+
+    const heardResult = sanitizeHeardStrict(source.heard, name);
+    if (!heardResult.ok) continue;
+    const nameFolded = asciiLower(name);
+    // 写法必须在文本里出现、且不能包含 name 本身（挡整句与「正词 + 语气词」这类片段）。
+    const usableHeard = heardResult.value
+      .filter((heardItem) => appearsInText(heardItem))
+      .filter((heardItem) => !asciiLower(heardItem).includes(nameFolded));
+
+    let heard: string[] = [];
     if (existing) {
-      // 已在词库的词只有带来词库里还没有的错写时才保留，heard 只记这些新的错写
-      heard = heard.filter((heardItem) => !existing.heardKeys.has(termKey(heardItem)));
+      // 已在词库的词：只有带来词库里还没有的错写时才保留；写法与任一现有词条术语相同的直接丢掉（写不进替换规则）。
+      heard = usableHeard
+        .filter((heardItem) => !existingTermKeys.has(termKey(heardItem)))
+        .filter((heardItem) => !existing.heardKeys.has(termKey(heardItem)))
+        .filter((heardItem) => !claimedHeardKeys.has(termKey(heardItem)));
       if (heard.length === 0) continue;
-      name = existing.term;
+    } else if (!appearsInText(name)) {
+      // 词库里没有的词：name 必须真的在这段文本里出现，否则整条丢弃；它自带的 heard 一律不采信。
+      continue;
     }
 
     const normalizedNote = clampNote(source.note);
@@ -203,7 +227,7 @@ export function validateSuggestItems(raw: unknown[], options: SuggestValidateOpt
     }
     if (out.length >= max) continue;
     indexByKey.set(key, out.length);
-    out.push({ name, note: normalizedNote, heard });
+    out.push({ name: existing ? existing.term : name, note: normalizedNote, heard });
     claim(heard);
   }
   return out;

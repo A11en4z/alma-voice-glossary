@@ -237,7 +237,7 @@
       <button id="cand-add" type="button" disabled>加入所选（0）</button>
       <button id="cand-dismiss" type="button" disabled>忽略所选</button>
     </div>
-    <div class="muted" style="margin-top: 6px">候选词由转写文本自动提取，只推荐不自动写入。勾选后加入词库，忽略过的名字不再推荐。</div>
+    <div id="cand-hint" class="muted" style="margin-top: 6px">出现 3 次以上的词、或词库里的词被听错时才会出现在这里。候选词只推荐不自动写入，勾选后加入词库，忽略过的名字不再推荐。</div>
   </section>
 
   <section class="card">
@@ -536,7 +536,18 @@
       candBanner.textContent = "";
     }
     $("cand-empty").hidden = candidateEntries.length !== 0;
-    $("cand-counts").textContent = candidateEntries.length > 0 ? "共 " + (Number(candidates.total) || candidateEntries.length) + " 条" : "";
+    var minCount = Number(candidates.minCount) || 3;
+    var shown = typeof candidates.shown === "number" ? candidates.shown : candidateEntries.length;
+    var pending = Number(candidates.pending) || 0;
+    var total = Number(candidates.total) || candidateEntries.length;
+    $("cand-empty").textContent = pending > 0
+      ? "暂时没有达到门槛的候选词（" + pending + " 条出现不足 " + minCount + " 次）"
+      : "没有新的候选词";
+    $("cand-counts").textContent = total > 0 ? "共 " + shown + " 条达标" : "";
+    var hint = "出现 " + minCount + " 次以上的词、或词库里的词被听错时才会出现在这里";
+    if (pending > 0) hint += "；另有 " + pending + " 条出现不足 " + minCount + " 次，达标后出现";
+    hint += "。候选词只推荐不自动写入，勾选后加入词库，忽略过的名字不再推荐。";
+    $("cand-hint").textContent = hint;
     updateCandidateButtons();
   }
 

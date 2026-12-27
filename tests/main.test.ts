@@ -1423,12 +1423,13 @@ test("编排：面板编辑 heard 与 note，非法项与跨词条冲突整次�
   }
 });
 
-test("编排：转写后异步提取候选，写候选文件、写一行 suggest 日志并推给面板（AC14）", async () => {
+test("编排：转写后异步提取候选，写候选文件、写一行 suggest 日志；出现 3 次才进面板候选区（AC14/AC17）", async () => {
   const h = await setup();
   try {
     await h.enable();
+    h.upstream.text = "帮我核对一下核信接口和洛柯的配置";
     h.upstream.suggestText = JSON.stringify([
-      { name: "核信接口", note: "内部接口名", heard: ["和信接口"] },
+      { name: "核信接口", note: "内部接口名", heard: [] },
       { name: "洛柯", note: "", heard: [] },
     ]);
     const response = await h.transcribe();
@@ -1442,8 +1443,8 @@ test("编排：转写后异步提取候选，写候选文件、写一行 suggest
     assert.equal(log.upstream, "stub");
     assert.equal(typeof log.inputTokens, "number");
     assert.equal(log.outputTokens, 30);
-    assert.ok(!JSON.stringify(log).includes("和信接口"), "日志不记候选与转写文本");
-    assert.ok(!JSON.stringify(log).includes("核信接口"));
+    assert.ok(!JSON.stringify(log).includes("核信接口"), "日志不记候选与转写文本");
+    assert.ok(!JSON.stringify(log).includes("洛柯"));
     assert.equal(h.statusItems[0].text, "术语库增强", "候选提取不改状态栏");
 
     // 上行的请求体：文本模型、result_format、转写文本与启用术语
@@ -1451,7 +1452,7 @@ test("编排：转写后异步提取候选，写候选文件、写一行 suggest
     assert.ok(call.path.includes("text-generation"));
     assert.equal(call.body.model, SUGGEST_MODEL);
     assert.equal(call.body.parameters.result_format, "message");
-    assert.ok(String(call.body.input.messages[1].content).includes("桩文本"));
+    assert.ok(String(call.body.input.messages[1].content).includes("核信接口"));
 
     // 候选文件只存六个字段，不存转写原文
     const raw = JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8"));
@@ -1461,18 +1462,77 @@ test("编排：转写后异步提取候选，写候选文件、写一行 suggest
       ["核信接口", "洛柯"],
     );
     assert.deepEqual(Object.keys(raw.entries[0]).sort(), ["count", "firstSeen", "heard", "lastSeen", "name", "note"]);
+    assert.equal(raw.entries[0].count, 1);
 
-    // 面板能拿到候选：名字、可能识别成、说明、出现次数
+    // 出现 1 次：候选留在文件里，但面板不显示（门槛 3），待达标条数告诉面板
     const panel = h.panels[0];
     await panel.emit({ type: "ready" });
-    const state = panel.posted.filter((item: any) => item.type === "state").pop();
+    let state = panel.posted.filter((item: any) => item.type === "state").pop();
     assert.equal(state.candidates.total, 2);
+    assert.equal(state.candidates.shown, 0);
+    assert.equal(state.candidates.pending, 2, "没到门槛的候选留在文件里，面板写待达标条数");
+    assert.equal(state.candidates.minCount, 3);
+    assert.deepEqual(state.candidates.entries, []);
+    assert.ok(String(panel.html).includes("出现 3 次以上"), "面板卡片写明门槛");
+
+    // 第 2 次提取：次数变 2，面板仍不显示
+    await h.transcribe();
+    const second = await h.waitForSuggestLog(2);
+    assert.equal(second.candidates, 2);
+    assert.equal(JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8")).entries[0].count, 2);
+    await panel.emit({ type: "ready" });
+    state = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.equal(state.candidates.shown, 0);
+    assert.equal(state.candidates.pending, 2);
+
+    // 第 3 次提取：count 到 3，面板「候选词条」区才出现它：名字、说明、出现 3 次
+    await h.transcribe();
+    await h.waitForSuggestLog(3);
+    await panel.emit({ type: "ready" });
+    state = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.equal(state.candidates.total, 2);
+    assert.equal(state.candidates.shown, 2);
+    assert.equal(state.candidates.pending, 0);
     const first = state.candidates.entries[0];
     assert.equal(first.name, "核信接口");
     assert.equal(first.note, "内部接口名");
-    assert.deepEqual(first.heard, ["和信接口"]);
-    assert.equal(first.count, 1);
+    assert.deepEqual(first.heard, []);
+    assert.equal(first.count, 3);
     assert.ok(!Number.isNaN(Date.parse(first.lastSeen)), "带最近出现时间");
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：词库术语的错写立即进面板候选区并带 heard，不受 3 次门槛限制（AC14/AC17）", async () => {
+  const h = await setup();
+  try {
+    await h.enable();
+    fs.writeFileSync(
+      h.glossaryFile,
+      JSON.stringify({ version: 1, entries: [{ term: "核信接口", weight: 4, superHot: false, enabled: true }] }),
+      "utf-8",
+    );
+    h.upstream.text = "把和信接口的配置核对一下";
+    h.upstream.suggestText = JSON.stringify([
+      { name: "核信接口", note: "内部接口名", heard: ["和信接口"] },
+      { name: "没在文本里的词", note: "", heard: [] },
+    ]);
+    await h.transcribe();
+    const log = await h.waitForSuggestLog();
+    assert.equal(log.candidates, 1, "name 不在文本里且不是词库术语的候选整条丢弃");
+    const saved = JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8")).entries;
+    assert.equal(saved.length, 1);
+    assert.deepEqual(saved[0].heard, ["和信接口"], "词库术语的错写保留 heard");
+
+    const panel = h.panels[0];
+    await panel.emit({ type: "ready" });
+    const state = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.equal(state.candidates.shown, 1);
+    assert.equal(state.candidates.pending, 0);
+    assert.equal(state.candidates.entries[0].name, "核信接口");
+    assert.deepEqual(state.candidates.entries[0].heard, ["和信接口"]);
+    assert.equal(state.candidates.entries[0].count, 1, "count 才 1 次，靠 heard 直通门槛");
   } finally {
     await h.teardown();
   }
@@ -1635,6 +1695,7 @@ test("编排：关掉「转写后自动推荐候选词」后不再发文本给�
       panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("已关闭转写后自动推荐候选词")),
     );
 
+    h.upstream.text = "帮我核对一下核信接口";
     h.upstream.suggestText = JSON.stringify([{ name: "核信接口", heard: [] }]);
     const response = await h.transcribe();
     assert.equal(response.status, 200);
@@ -1691,8 +1752,9 @@ test("编排：候选隐私——候选文件、日志与 logger 里没有转写
   const h = await setup();
   try {
     await h.enable();
-    h.upstream.text = "机密原文特征词甲乙丙";
-    h.upstream.suggestText = JSON.stringify([{ name: "核信接口", note: "内部接口名", heard: ["和信接口"] }]);
+    // 候选名必须在文本里出现（v2.1 校验规则），所以文本里同时放特征词与候选名。
+    h.upstream.text = "帮我核对一下核信接口，机密原文特征词甲乙丙";
+    h.upstream.suggestText = JSON.stringify([{ name: "核信接口", note: "内部接口名", heard: [] }]);
     await h.transcribe();
     await h.waitForSuggestLog();
 
@@ -1704,9 +1766,10 @@ test("编排：候选隐私——候选文件、日志与 logger 里没有转写
       assert.ok(!raw.includes(TEST_DASH_KEY), "密钥不进候选文件与日志");
     }
     assert.ok(!candidatesRaw.includes('"text"'), "候选文件没有整句原文字段");
-    // 候选自身的字段是允许落盘的
+    // 候选自身的字段是允许落盘的（词库里没有的词不带 heard，见 v2.1）
     assert.ok(candidatesRaw.includes("核信接口"));
-    assert.ok(candidatesRaw.includes("和信接口"));
+    assert.ok(candidatesRaw.includes("内部接口名"));
+    assert.deepEqual(JSON.parse(candidatesRaw).entries[0].heard, []);
   } finally {
     await h.teardown();
   }
@@ -1795,9 +1858,22 @@ test("编排：同一批两个候选共享同一个写法时只有先出现的�
   const h = await setup();
   try {
     await h.enable();
+    // 只有词库术语的错写才带 heard（v2.1），所以两条候选都已在词库里，各带一个新写法。
+    fs.writeFileSync(
+      h.glossaryFile,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          { term: "核信接口", weight: 4, superHot: false, enabled: true },
+          { term: "河信接口", weight: 4, superHot: false, enabled: true },
+        ],
+      }),
+      "utf-8",
+    );
+    h.upstream.text = "核对一下核信接口和河信接口，之前叫和信接口和河新接口";
     h.upstream.suggestText = JSON.stringify([
       { name: "核信接口", note: "内部接口名", heard: ["和信接口"] },
-      { name: "河信接口", note: "", heard: ["和信接口"] },
+      { name: "河信接口", note: "", heard: ["和信接口", "河新接口"] },
     ]);
     await h.transcribe();
     await h.waitForSuggestLog();
@@ -1808,9 +1884,9 @@ test("编排：同一批两个候选共享同一个写法时只有先出现的�
       ["核信接口", "河信接口"],
     );
     assert.deepEqual(saved[0].heard, ["和信接口"]);
-    assert.deepEqual(saved[1].heard, [], "重复写法在提取校验阶段就丢掉，留到加入时会被整批拒掉");
+    assert.deepEqual(saved[1].heard, ["河新接口"], "重复写法在提取校验阶段就丢掉，留到加入时会被整批拒掉");
 
-    // 两条一起加入：成功，词库里两条都在，第二条不带 heard
+    // 两条一起加入：成功，共享写法不会把整批拒掉
     const panel = h.panels[0];
     await panel.emit({ type: "candidateAdd", names: ["核信接口", "河信接口"] });
     const feedback = panel.posted.filter((item: any) => item.type === "feedback").pop();
@@ -1821,7 +1897,7 @@ test("编排：同一批两个候选共享同一个写法时只有先出现的�
       ["核信接口", "河信接口"],
     );
     assert.deepEqual(entries[0].heard, ["和信接口"]);
-    assert.equal("heard" in entries[1], false);
+    assert.deepEqual(entries[1].heard, ["河新接口"]);
   } finally {
     await h.teardown();
   }
@@ -1885,15 +1961,19 @@ test("编排：文本模型返回数组形态 content 时同样能提取候选�
   const h = await setup();
   try {
     await h.enable();
+    h.upstream.text = "帮我核对一下核信接口";
     h.upstream.suggestContentArray = true;
-    h.upstream.suggestText = JSON.stringify([{ name: "核信接口", note: "内部接口名", heard: ["和信接口"] }]);
+    h.upstream.suggestText = JSON.stringify([{ name: "核信接口", note: "内部接口名", heard: [] }]);
     const response = await h.transcribe();
     assert.equal(response.status, 200);
     const log = await h.waitForSuggestLog();
     assert.equal(log.candidates, 1);
     assert.equal(log.errorCode, null);
     const saved = JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8")).entries;
-    assert.deepEqual(saved.map((item: any) => item.name), ["核信接口"]);
+    assert.deepEqual(
+      saved.map((item: any) => item.name),
+      ["核信接口"],
+    );
   } finally {
     await h.teardown();
   }

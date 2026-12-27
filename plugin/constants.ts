@@ -87,6 +87,8 @@ export const SUGGEST_TERMS_MAX = 200;
 export const SUGGEST_TERM_NOTE_MAX_CHARS = 30;
 export const SUGGEST_MAX_PER_RUN = 5;
 export const CANDIDATES_MAX = 200;
+/** 候选出现在面板的最小出现次数；`heard` 非空（只可能是词库术语的错写）的候选不受它限制。 */
+export const CANDIDATE_MIN_COUNT = 3;
 
 export const STATUS_BAR_ID = "voice-glossary-status";
 export const PANEL_ID = "glossary";

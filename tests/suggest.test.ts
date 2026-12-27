@@ -74,6 +74,37 @@ test("buildSuggestBody：qwen 文本模型、系统与用户两条 message、res
   assert.ok(SUGGEST_SYSTEM_PROMPT.includes("只输出一个 JSON 数组"));
 });
 
+test("SUGGEST_SYSTEM_PROMPT：只提冷门易错专名，写明排除清单与 heard 规则（v2.1）", () => {
+  for (const keyword of ["冷门", "不常见", "专有名词", "人名", "地名", "产品名", "项目代号", "行业内部术语"]) {
+    assert.ok(SUGGEST_SYSTEM_PROMPT.includes(keyword), `提示词要收窄到「${keyword}」`);
+  }
+  for (const excluded of [
+    "常见词",
+    "通用技术词",
+    "按钮",
+    "页面",
+    "列表",
+    "看板",
+    "图表",
+    "清单",
+    "弹窗",
+    "抽屉",
+    "术语库",
+    "候选词条",
+    "录音",
+    "转写",
+    "动词",
+    "形容词",
+  ]) {
+    assert.ok(SUGGEST_SYSTEM_PROMPT.includes(excluded), `提示词要排除「${excluded}」`);
+  }
+  assert.ok(SUGGEST_SYSTEM_PROMPT.includes("已经写对"), "文本里已经写对、不靠术语库也能识别对的词不提");
+  assert.ok(SUGGEST_SYSTEM_PROMPT.includes("拿不准就不提"));
+  assert.ok(SUGGEST_SYSTEM_PROMPT.includes("必须是这段文本里有的词"), "name 用文本里实际出现的写法");
+  assert.ok(SUGGEST_SYSTEM_PROMPT.includes("不要放整句"));
+  assert.ok(SUGGEST_SYSTEM_PROMPT.includes("包含 name 本身"), "heard 不放包含 name 本身的片段");
+});
+
 test("buildSuggestUserContent：没有现有术语时只发转写文本", () => {
   const content = buildSuggestUserContent("随便一段话", []);
   assert.equal(content, "语音转写文本：\n随便一段话");
@@ -99,14 +130,18 @@ test("extractJsonArray：纯 JSON、代码块包裹、前后多余文字都能�
 });
 
 test("validateSuggestItems：name 不合格、heard 项不合格、非对象项都丢弃，note 截断到 60 字符", () => {
-  const items = validateSuggestItems([
-    { name: "", heard: ["和信接口"] },
-    { name: "核信接口", heard: ["和信接口", 42] },
-    { name: "璇枢", heard: ["玄殊"], note: "说明".repeat(40) },
-    "垃圾",
-    null,
-    { name: "洛柯", heard: "不是数组", note: 42 },
-  ]);
+  const text = "通知璇枢、洛柯，还有核信接口";
+  const items = validateSuggestItems(
+    [
+      { name: "", heard: ["和信接口"] },
+      { name: "核信接口", heard: ["和信接口", 42] },
+      { name: "璇枢", heard: ["玄殊"], note: "说明".repeat(40) },
+      "垃圾",
+      null,
+      { name: "洛柯", heard: "不是数组", note: 42 },
+    ],
+    { text, existing: [{ term: "核信接口", heard: [] }] },
+  );
   assert.deepEqual(
     items.map((item) => item.name),
     ["璇枢", "洛柯"],
@@ -115,21 +150,25 @@ test("validateSuggestItems：name 不合格、heard 项不合格、非对象项�
   assert.equal(items[0].note.length, 60);
   assert.equal(items[1].note, "");
   assert.deepEqual(items[1].heard, []);
+  assert.deepEqual(items[0].heard, [], "词库里没有的词不带 heard（模型给的写法不采信）");
 });
 
 test("validateSuggestItems：单次 8 条只保留前 5 条；同名条目合并 heard 并保留先出现的非空 note（AC17）", () => {
   const eight = Array.from({ length: 8 }, (_, index) => ({ name: `术语${index}`, heard: [], note: "" }));
-  const truncated = validateSuggestItems(eight);
+  const truncated = validateSuggestItems(eight, { text: "术语0 术语1 术语2 术语3 术语4 术语5 术语6 术语7" });
   assert.equal(truncated.length, SUGGEST_MAX_PER_RUN);
   assert.deepEqual(
     truncated.map((item) => item.name),
     ["术语0", "术语1", "术语2", "术语3", "术语4"],
   );
 
-  const merged = validateSuggestItems([
-    { name: "核信接口", heard: ["和信接口"], note: "" },
-    { name: "核信接口", heard: ["和信接口", "何信接口"], note: "内部接口名" },
-  ]);
+  const merged = validateSuggestItems(
+    [
+      { name: "核信接口", heard: ["和信接口"], note: "" },
+      { name: "核信接口", heard: ["和信接口", "何信接口"], note: "内部接口名" },
+    ],
+    { text: "把和信接口和何信接口改成核信接口", existing: [{ term: "核信接口", heard: [] }] },
+  );
   assert.equal(merged.length, 1);
   assert.deepEqual(merged[0].heard, ["和信接口", "何信接口"]);
   assert.equal(merged[0].note, "内部接口名");
@@ -146,9 +185,14 @@ test("validateSuggestItems：已在词库的词只有带来新 heard 才保留�
       { name: "MAGPIE", heard: ["make pie", "maple"] },
       { name: "alma", heard: ["Omer"] },
       { name: "新词", heard: ["Magpie", "新错的"] },
+      { name: "没出现的词", heard: [] },
       { name: "已忽略的词", heard: [] },
     ],
-    { existing, dismissed: ["已忽略的词"] },
+    {
+      text: "make pie 和 maple、Omer，新词、新错的，已忽略的词",
+      existing,
+      dismissed: ["已忽略的词"],
+    },
   );
   assert.deepEqual(
     items.map((item) => item.name),
@@ -156,19 +200,32 @@ test("validateSuggestItems：已在词库的词只有带来新 heard 才保留�
   );
   assert.deepEqual(items[0].heard, ["maple"], "只保留词库里没有的写法");
   assert.deepEqual(items[1].heard, ["Omer"]);
-  assert.deepEqual(items[2].heard, ["新错的"], "与现有词条术语相同的写法不写进候选");
+  assert.deepEqual(items[2].heard, [], "词库里没有的词丢掉模型给的 heard（写法与词条术语相同的也不写进候选）");
+  assert.ok(!items.some((item) => item.name === "没出现的词"), "name 不在文本里且不是词库术语的整条丢弃");
 });
 
-test("validateSuggestItems：等于 name 的 heard 项与重复项被剔除", () => {
-  const items = validateSuggestItems([{ name: "核信接口", heard: ["核信接口", "和信接口", "和信接口", " 和信接口 "] }]);
-  assert.deepEqual(items[0].heard, ["和信接口"]);
+test("validateSuggestItems：等于或含 name 的 heard 项、重复项、文本里没出现的项都剔除", () => {
+  const items = validateSuggestItems(
+    [{ name: "核信接口", heard: ["核信接口", "核信接口吧", "和信接口", "和信接口", " 和信接口 ", "何信接口"] }],
+    { text: "把和信接口、核信接口吧和核信接口改一下", existing: [{ term: "核信接口", heard: [] }] },
+  );
+  assert.deepEqual(items[0].heard, ["和信接口"], "含 name 本身的项丢掉、重复项去重、文本里没出现的项丢掉");
 });
 
 test("validateSuggestItems：同一批两个候选共享同一个写法时只有先出现的声明它（Nit 1）", () => {
-  const items = validateSuggestItems([
-    { name: "核信接口", note: "", heard: ["和信接口"] },
-    { name: "河信接口", note: "", heard: ["和信接口", "河新接口"] },
-  ]);
+  const items = validateSuggestItems(
+    [
+      { name: "核信接口", note: "", heard: ["和信接口"] },
+      { name: "河信接口", note: "", heard: ["和信接口", "河新接口"] },
+    ],
+    {
+      text: "和信接口、河新接口、核信接口、河信接口",
+      existing: [
+        { term: "核信接口", heard: [] },
+        { term: "河信接口", heard: [] },
+      ],
+    },
+  );
   assert.deepEqual(
     items.map((item) => item.name),
     ["核信接口", "河信接口"],
@@ -177,21 +234,35 @@ test("validateSuggestItems：同一批两个候选共享同一个写法时只有
   assert.deepEqual(items[1].heard, ["河新接口"], "重复的写法丢掉，别的写法还在");
 
   // 大小写不敏感：ASCII 写法同样按 termKey 判重
-  const ascii = validateSuggestItems([
-    { name: "Magpie", heard: ["make pie"] },
-    { name: "Alma", heard: ["MAKE PIE", "Omer"] },
-  ]);
+  const ascii = validateSuggestItems(
+    [
+      { name: "Magpie", heard: ["make pie"] },
+      { name: "Alma", heard: ["MAKE PIE", "Omer"] },
+    ],
+    {
+      text: "make pie、Omer、Magpie、Alma",
+      existing: [
+        { term: "Magpie", heard: [] },
+        { term: "Alma", heard: [] },
+      ],
+    },
+  );
   assert.deepEqual(ascii[0].heard, ["make pie"]);
   assert.deepEqual(ascii[1].heard, ["Omer"]);
 
   // 已在词库的词：唯一的新写法被前面的候选先声明了 → 这一条整条丢弃
-  const existing = [{ term: "河信接口", heard: [] }];
   const dropped = validateSuggestItems(
     [
       { name: "核信接口", heard: ["和信接口"] },
       { name: "河信接口", heard: ["和信接口"] },
     ],
-    { existing },
+    {
+      text: "和信接口、核信接口、河信接口",
+      existing: [
+        { term: "核信接口", heard: [] },
+        { term: "河信接口", heard: [] },
+      ],
+    },
   );
   assert.deepEqual(
     dropped.map((item) => item.name),
@@ -199,6 +270,25 @@ test("validateSuggestItems：同一批两个候选共享同一个写法时只有
     "没有新写法可补的既有词条不再作为候选",
   );
 });
+
+test("validateSuggestItems：词库术语的错写保留 heard，name 不在文本里也保留（v2.1 文本校验口径，AC17）", () => {
+  // 文本里只出现了错写，词库写法本身没出现：这正是「词库术语的错写」要抓的情形。
+  const items = validateSuggestItems(
+    [
+      { name: "核信接口", note: "内部接口名", heard: ["和信接口"] },
+      { name: "核信接口", note: "", heard: ["何信接口"] },
+      { name: "别的新词", note: "", heard: ["和信接口"] },
+    ],
+    { text: "把和信接口的配置核对一下，何信接口也在", existing: [{ term: "核信接口", heard: [] }] },
+  );
+  assert.deepEqual(items, [{ name: "核信接口", note: "内部接口名", heard: ["和信接口", "何信接口"] }]);
+  assert.ok(!items.some((item) => item.name === "别的新词"), "非词库的名字不在文本里 → 整条丢弃");
+
+  // 文本校验大小写不敏感：ASCII 折叠后做子串包含
+  const ascii = validateSuggestItems([{ name: "alma", heard: ["Omer"] }], { text: "核对一下 ALMA 的配置" });
+  assert.deepEqual(ascii, [{ name: "alma", note: "", heard: [] }]);
+});
+
 
 // ---------------------------------------------------------------------------
 // 调用：并发、超时、失败分类
@@ -269,10 +359,11 @@ test("createSuggestRunner：请求发到文本生成端点并带上 model / prom
       usage: { input_tokens: 120, output_tokens: 30 },
     },
   }));
+  const transcript = "帮我核对一下核信接口，别写成和信接口";
   try {
     const runner = createSuggestRunner();
     const outcome = await runner.run(
-      { text: "帮我核对一下和信接口", terms: [{ term: "Magpie", note: "" }] },
+      { text: transcript, terms: [{ term: "Magpie", note: "" }] },
       { apiKey: "unit-test-key", endpointUrl: stub.url },
     );
     assert.equal(outcome.status, "ok");
@@ -283,12 +374,17 @@ test("createSuggestRunner：请求发到文本生成端点并带上 model / prom
     assert.ok(stub.calls[0].path.endsWith(SUGGEST_PATH));
     assert.equal(stub.calls[0].body.model, SUGGEST_MODEL);
     assert.equal(stub.calls[0].body.parameters.result_format, "message");
-    assert.ok(String(stub.calls[0].body.input.messages[1].content).includes("帮我核对一下和信接口"));
+    assert.ok(String(stub.calls[0].body.input.messages[1].content).includes(transcript));
     const parsed = extractJsonArray(outcome.rawText);
     assert.equal(parsed.ok, true);
-    assert.deepEqual(parsed.ok && validateSuggestItems(parsed.items), [
-      { name: "核信接口", note: "内部接口名", heard: ["和信接口"] },
-    ]);
+    assert.deepEqual(
+      parsed.ok &&
+        validateSuggestItems(parsed.items, {
+          text: transcript,
+          existing: [{ term: "核信接口", heard: [] }],
+        }),
+      [{ name: "核信接口", note: "内部接口名", heard: ["和信接口"] }],
+    );
     assert.equal(runner.running, false);
   } finally {
     await stub.close();
@@ -303,14 +399,16 @@ test("createSuggestRunner：content 是数组形态时同样能取到文本（�
       usage: { input_tokens: 10, output_tokens: 5 },
     },
   }));
+  const transcript = "帮我核对一下核信接口";
   try {
     const runner = createSuggestRunner();
-    const outcome = await runner.run({ text: "帮我核对一下和信接口", terms: [] }, { apiKey: "unit-test-key", endpointUrl: stub.url });
+    const outcome = await runner.run({ text: transcript, terms: [] }, { apiKey: "unit-test-key", endpointUrl: stub.url });
     assert.equal(outcome.status, "ok");
     const parsed = extractJsonArray(outcome.rawText);
     assert.equal(parsed.ok, true);
-    assert.deepEqual(parsed.ok && validateSuggestItems(parsed.items), [
-      { name: "核信接口", note: "", heard: ["和信接口"] },
+    // 词库里没有核信接口：模型给的 heard 不采信，name 必须出现在文本里
+    assert.deepEqual(parsed.ok && validateSuggestItems(parsed.items, { text: transcript }), [
+      { name: "核信接口", note: "", heard: [] },
     ]);
   } finally {
     await stub.close();
