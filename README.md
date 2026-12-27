@@ -9,11 +9,21 @@ Alma 的语音输入走百炼 dashscope 通道时只传了 `language`，不传�
 - 维护一份本地术语库（词条 + 权重）；
 - 插件内起一个本地转写服务，把 Alma 的 `openai-compatible` 语音通道接到它；
 - 转发时把术语库作为「即时热词」（`parameters.vocabulary`）带给 `qwen-audio-3.1-asr-flash`，识别即纠偏；
-- 失败时按两档回退（热词增强 → dashscope 直连），不会让语音输入直接不可用。
+- 失败时按两档回退（热词增强 → dashscope 直连），不会让语音输入直接不可用；
+- 词条可记「可能被识别成」的写法（`heard`），面板里显示，转写文本里命中就改回正词；
+- 每次转写后用百炼文本模型从结果里挑候选词条，面板「候选词条」区勾选加入词库或忽略。
 
 ## 当前阶段
 
-实现完成（125 项单测）、独立审查两轮通过、运行时验收：AC1/AC3/AC5/AC6/AC8/AC11 通过，AC2/AC9/AC10 部分通过，AC4/AC7 未验证（需重启 Alma 带 `ALMA_VOICE_GLOSSARY_UPSTREAM` 或重启时序）；插件已安装、`featureEnabled=false`。
+**v0.1.0 初版发布。** 实现完成（202 项单测）、独立审查通过、运行时验收：AC1/AC3/AC5/AC6/AC7/AC8/AC11 与 v2 的 AC12–AC15 通过，AC2/AC9/AC10/AC16/AC17 部分通过（缺 T2 音频、桩上游需带 `ALMA_VOICE_GLOSSARY_UPSTREAM` 重启 Alma、部分规则用单测覆盖）。见 [docs/acceptance-AlmaVoiceGlossary.md](docs/acceptance-AlmaVoiceGlossary.md)。
+
+## 安装
+
+1. `node scripts/install.mjs` —— 把 `plugin/` 复制到 `~/.config/alma/plugins/voice-glossary/`
+2. `curl -fsS -X POST http://127.0.0.1:23001/api/plugins/refresh`（端口取 `ALMA_PORT`，默认 23001）
+3. 在 Alma 里打开术语库面板（状态栏「未启用」→ 面板），点「启用增强」
+
+停用：面板点「停用增强」（或在 Alma 设置里停用插件），语音设置会恢复到启用前的原值。
 
 ## 文档
 
@@ -30,11 +40,13 @@ Alma 的语音输入走百炼 dashscope 通道时只传了 `language`，不传�
 | [AGENTS.md](AGENTS.md) | 实现约束、命令与安全边界；细节在 [agent_docs/](agent_docs/) |
 | [docs/review-implementation-AlmaVoiceGlossary.md](docs/review-implementation-AlmaVoiceGlossary.md) | 实现独立审查与复审报告：缺陷、修复方案与回归测试 |
 | [docs/acceptance-AlmaVoiceGlossary.md](docs/acceptance-AlmaVoiceGlossary.md) | 运行时验收报告：验收标准逐条结论、证据与未验证项 |
-| [plugin/](plugin/) | 插件源码（9 个文件） |
-| [tests/](tests/) | 单测（`node --test tests/`，125 项） |
+| [docs/review-v2-AlmaVoiceGlossary.md](docs/review-v2-AlmaVoiceGlossary.md) | v2 增量（易听成写法、转写后候选词推荐）独立审查报告 |
+| [plugin/](plugin/) | 插件源码（12 个文件） |
+| [tests/](tests/) | 单测（`node --test tests/`，202 项） |
 
 ## 环境
 
-- 平台：Windows（Alma 桌面版 0.4.3077）
+- 平台：Windows（Alma 桌面版 0.4.3125）
 - 识别模型：`qwen-audio-3.1-asr-flash`（百炼 / DashScope，即时热词），降级 `qwen3-asr-flash`
+- 候选词提取：`qwen-flash`（百炼文本模型，同一把密钥；`qwen-turbo` 在该账号下 404）
 - 密钥：`DASHSCOPE_API_KEY`
