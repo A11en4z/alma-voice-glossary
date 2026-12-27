@@ -1,7 +1,6 @@
 // 候选词提取：提示词、请求体、响应解析、单次校验、并发与超时。
 // 只发请求与解析，不决定触发时机（在 main.ts）、不写词库也不写候选文件。不记转写文本。
 import {
-  NOTE_MAX_CHARS,
   SUGGEST_MAX_PER_RUN,
   SUGGEST_MODEL,
   SUGGEST_TERM_NOTE_MAX_CHARS,
@@ -10,7 +9,7 @@ import {
   SUGGEST_TIMEOUT_MS,
   SUGGEST_URL,
 } from "./constants.ts";
-import { entryHeard, termKey, validateTerm } from "./glossary.ts";
+import { clampNote, entryHeard, termKey, validateTerm } from "./glossary.ts";
 import type { GlossaryEntry } from "./glossary.ts";
 import { redactSummary } from "./state.ts";
 import { callUpstream, describeError } from "./upstream.ts";
@@ -134,6 +133,8 @@ function sanitizeHeardStrict(raw: unknown, name: string): { ok: true; value: str
  * 校验模型返回的候选：name 必须通过 validateTerm；heard 逐项校验（不合格整条丢弃）、去重、剔除等于 name 的项；
  * 与现有词条术语相同的 name 只有带上词库里还没有的 heard 时才保留（name 用词库里的写法）；
  * 与已忽略名单相同的 name 丢弃；note 非字符串按空串、超过 NOTE_MAX_CHARS 截断；单次最多 max 条。
+ * 同一批里两个不同候选共享同一个写法时，先出现的那个声明它，后面的丢掉这一项——
+ * 否则两个都进候选，到「加入所选」时才会被跨词条冲突整批拒掉。
  */
 export function validateSuggestItems(raw: unknown[], options: SuggestValidateOptions = {}): SuggestItem[] {
   const max = options.max ?? SUGGEST_MAX_PER_RUN;
@@ -152,6 +153,11 @@ export function validateSuggestItems(raw: unknown[], options: SuggestValidateOpt
 
   const out: SuggestItem[] = [];
   const indexByKey = new Map<string, number>();
+  // 本批里已被某个候选声明过的写法（termKey）。
+  const claimedHeardKeys = new Set<string>();
+  const claim = (items: string[]) => {
+    for (const heardItem of items) claimedHeardKeys.add(termKey(heardItem));
+  };
   for (const item of raw) {
     if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
     const source = item as Record<string, unknown>;
@@ -161,6 +167,8 @@ export function validateSuggestItems(raw: unknown[], options: SuggestValidateOpt
     if (!heardResult.ok) continue;
     // 写法与任一现有词条的术语相同：写不进替换规则，这里直接丢掉这一项写法
     let heard = heardResult.value.filter((heardItem) => !existingTermKeys.has(termKey(heardItem)));
+    // 同一批里先出现的候选已经声明过这个写法：后面的丢掉它，避免两个候选共享同一个写法
+    heard = heard.filter((heardItem) => !claimedHeardKeys.has(termKey(heardItem)));
 
     let name = checked.value;
     const key = termKey(name);
@@ -174,26 +182,29 @@ export function validateSuggestItems(raw: unknown[], options: SuggestValidateOpt
       name = existing.term;
     }
 
-    const note = typeof source.note === "string" ? source.note.trim() : "";
-    const normalizedNote = note.length > NOTE_MAX_CHARS ? note.slice(0, NOTE_MAX_CHARS) : note;
+    const normalizedNote = clampNote(source.note);
 
     const at = indexByKey.get(key);
     if (at !== undefined) {
       const current = out[at];
       const merged = [...current.heard];
       const seen = new Set(merged.map((heardItem) => termKey(heardItem)));
+      const added: string[] = [];
       for (const heardItem of heard) {
         const heardKey = termKey(heardItem);
         if (seen.has(heardKey)) continue;
         seen.add(heardKey);
         merged.push(heardItem);
+        added.push(heardItem);
       }
+      claim(added);
       out[at] = { name: current.name, note: current.note !== "" ? current.note : normalizedNote, heard: merged };
       continue;
     }
     if (out.length >= max) continue;
     indexByKey.set(key, out.length);
     out.push({ name, note: normalizedNote, heard });
+    claim(heard);
   }
   return out;
 }

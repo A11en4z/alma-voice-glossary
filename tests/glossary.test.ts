@@ -10,6 +10,7 @@ import {
   backupCorruptGlossary,
   buildVocabulary,
   checkHeardSubmission,
+  clampNote,
   countInvalidSameTerm,
   deleteEntry,
   exportGlossary,
@@ -700,6 +701,36 @@ test("addEntry / patchEntry：带上并改写 heard 与 note，清空时删掉�
   const plain = addEntry([], "Magpie");
   assert.equal("heard" in plain[0], false);
   assert.equal("note" in plain[0], false);
+});
+
+test("patchEntry / addEntry：说明按 PRD 截断到 60 个字符，与读盘同一口径（Minor 1）", () => {
+  const longNote = "说".repeat(80);
+  const added = addEntry([], "核信接口", 4, false, { note: longNote });
+  assert.equal(String(added[0].note).length, 60, "addEntry 写说明时截断");
+
+  const patched = patchEntry(added, "核信接口", { note: "明".repeat(80) });
+  assert.equal(String(patched[0].note).length, 60, "patchEntry 写说明时截断");
+  assert.equal(String(patched[0].note), "明".repeat(60));
+
+  // 恰好 60 个字符不截；首尾空白先 trim 再算长度
+  const exact = patchEntry(patched, "核信接口", { note: `  ${"字".repeat(60)}  ` });
+  assert.equal(String(exact[0].note), "字".repeat(60));
+
+  // 与 normalizeEntry（读盘）口径一致：写进去的说明读回来一字不差
+  const reread = normalizeEntry(patched[0], "skip");
+  assert.equal(reread.ok, true);
+  assert.equal(reread.ok && reread.value.entry.note, "明".repeat(60));
+});
+
+test("clampNote：trim 后截断到 60 字符，非字符串按空串", () => {
+  assert.equal(clampNote("  内部接口名  "), "内部接口名");
+  assert.equal(clampNote("字".repeat(59)).length, 59);
+  assert.equal(clampNote("字".repeat(60)).length, 60);
+  assert.equal(clampNote("字".repeat(61)).length, 60);
+  assert.equal(clampNote("   "), "");
+  assert.equal(clampNote(undefined), "");
+  assert.equal(clampNote(42), "");
+  assert.equal(clampNote(["x"]), "");
 });
 
 test("mutateGlossary：面板写盘落规范化后的 heard，外部违规条目里的 heard 原样保留（AC12）", async () => {

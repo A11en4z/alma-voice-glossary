@@ -41,6 +41,15 @@ export function termKey(term: string): string {
   return term.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 
+/**
+ * 说明字段：trim 后截断到 NOTE_MAX_CHARS，空串表示没有说明。
+ * 读盘、面板写入、候选写入与候选提取共用同一口径（PRD：面板与候选写入时截断到 60 个字符）。
+ */
+export function clampNote(raw: unknown): string {
+  const note = typeof raw === "string" ? raw.trim() : "";
+  return note.length > NOTE_MAX_CHARS ? note.slice(0, NOTE_MAX_CHARS) : note;
+}
+
 /** 只把 ASCII 大写字母转小写，其余字符（含中日韩）原样保留。 */
 export function asciiLower(text: string): string {
   return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -189,9 +198,9 @@ export function normalizeEntry(
   if (source.note === undefined || source.note === null) {
     delete entry.note;
   } else if (typeof source.note === "string") {
-    const note = source.note.trim();
+    const note = clampNote(source.note);
     if (note === "") delete entry.note;
-    else entry.note = note.length > NOTE_MAX_CHARS ? note.slice(0, NOTE_MAX_CHARS) : note;
+    else entry.note = note;
   } else {
     // note 不是字符串时按空串处理
     delete entry.note;
@@ -551,7 +560,7 @@ export function addEntry(
   const entry: GlossaryEntry = { term: term.trim(), weight, superHot, enabled: true };
   const heard = entryHeard(extras);
   if (heard.length > 0) entry.heard = [...heard];
-  const note = typeof extras.note === "string" ? extras.note.trim() : "";
+  const note = clampNote(extras.note);
   if (note !== "") entry.note = note;
   return [...entries, entry];
 }
@@ -572,7 +581,8 @@ export function patchEntry(entries: GlossaryEntry[], term: string, patch: Patch)
       else delete next.heard;
     }
     if (patch.note !== undefined) {
-      const note = patch.note.trim();
+      // 与读盘、候选写入同一口径：trim 后截断到 NOTE_MAX_CHARS，空串表示清掉说明。
+      const note = clampNote(patch.note);
       if (note === "") delete next.note;
       else next.note = note;
     }

@@ -144,6 +144,14 @@ export type PluginDeps = {
 // 进程内只激活一次；重复调用返回同一个句柄。
 let active: PluginRuntime | null = null;
 
+/**
+ * v2 两个开关的读盘口径：只有明确是 false（含手改成字符串 "false"）才关，
+ * 缺省、true 或别的意外值都按开处理（默认开）。
+ */
+export function toSwitchValue(raw: unknown): boolean {
+  return raw !== false && raw !== "false";
+}
+
 export async function activate(context: any, deps: PluginDeps = {}): Promise<{ dispose: () => Promise<void> }> {
   if (active) {
     const existing = active;
@@ -734,6 +742,8 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         outputTokens: outcome.outputTokens,
         upstream: endpoint.label,
       };
+      // dispose 里已经中止了这次提取：不再写日志、不再碰候选文件。
+      if (disposed) return;
       if (outcome.status !== "ok") {
         logSuggest({ ...usage, errorCode: outcome.errorCode ?? "error", errorSummary: outcome.errorSummary });
         return;
@@ -788,6 +798,8 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
       total: loaded.entries.length,
       shown: Math.min(loaded.entries.length, CANDIDATES_MAX),
       corrupt: loaded.corrupt,
+      // 损坏原因给面板横幅用；没损坏时为 null。
+      reason: loaded.reason,
       entries: loaded.entries.slice(0, CANDIDATES_MAX).map((candidate) => ({
         name: candidate.name,
         note: candidate.note,
@@ -1094,36 +1106,41 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         return;
       }
       // 跨词条冲突整次拒绝并提示原因，不做部分写入。
-      const glossaryRead = readGlossary(glossaryFile);
-      let working: GlossaryEntry[] = glossaryRead.ok ? glossaryRead.entries : [];
-      for (const candidate of picked) {
-        const checked = validateTerm(candidate.name);
-        if (!checked.ok) {
-          postPanelFeedback(false, checked.reason);
-          return;
-        }
-        const conflict = checkHeardSubmission(working, candidate.name, candidate.heard);
-        if (conflict) {
-          postPanelFeedback(false, `加入失败：候选「${candidate.name}」${conflict.reason}`);
-          return;
-        }
-        working = mergeCandidateIntoGlossary(working, candidate).entries;
-      }
+      // 检查放在写队列里（与面板 add 同口径）：两次并发提交不会都通过检查、落到文件里共享同一个写法。
       let added = 0;
       let updated = 0;
+      let rejection: string | null = null;
       try {
         await mutateGlossary((current: GlossaryEntry[]) => {
           let next = current;
+          let localAdded = 0;
+          let localUpdated = 0;
           for (const candidate of picked) {
+            const checked = validateTerm(candidate.name);
+            if (!checked.ok) {
+              rejection = checked.reason;
+              return current;
+            }
+            const conflict = checkHeardSubmission(next, candidate.name, candidate.heard);
+            if (conflict) {
+              rejection = `加入失败：候选「${candidate.name}」${conflict.reason}`;
+              return current;
+            }
             const result = mergeCandidateIntoGlossary(next, candidate);
             next = result.entries;
-            if (result.added) added += 1;
-            if (result.updated) updated += 1;
+            if (result.added) localAdded += 1;
+            if (result.updated) localUpdated += 1;
           }
+          added = localAdded;
+          updated = localUpdated;
           return next;
         }, glossaryFile);
       } catch (error) {
         postPanelFeedback(false, importError(error));
+        return;
+      }
+      if (rejection !== null) {
+        postPanelFeedback(false, rejection);
         return;
       }
       try {
@@ -1136,6 +1153,11 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         safeLog("warn", `清理已加入的候选失败：${describeError(error)}`);
       }
       const extra = missing.length > 0 ? `（另有 ${missing.length} 条已不在候选列表里）` : "";
+      if (added + updated === 0) {
+        // 词库本来就有这些名字和写法：写盘被跳过，如实说没有改动，别报「新增 0 条」让人以为出了错。
+        postPanelFeedback(true, `所选候选没有带来新内容，词库未改动${extra}`);
+        return;
+      }
       postPanelFeedback(true, `已加入 ${picked.length} 条词条：新增 ${added} 条，补充已有词条 ${updated} 条${extra}`);
       return;
     }
@@ -1161,12 +1183,25 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         return;
       }
       if (type === "setSuggestEnabled") {
+        const previous = suggestEnabled;
         suggestEnabled = message.enabled;
-        await writePrivate(SETTING_SUGGEST_ENABLED, suggestEnabled);
+        // 私有设置写不进去时把内存里的开关退回原值，并如实说没保存，别回「已开启/已关闭」。
+        const saved = await writePrivate(SETTING_SUGGEST_ENABLED, suggestEnabled);
+        if (!saved) {
+          suggestEnabled = previous;
+          postPanelFeedback(false, "开关没能保存，请重试");
+          return;
+        }
         postPanelFeedback(true, suggestEnabled ? "已开启转写后自动推荐候选词" : "已关闭转写后自动推荐候选词");
       } else {
+        const previous = heardFixEnabled;
         heardFixEnabled = message.enabled;
-        await writePrivate(SETTING_HEARD_FIX_ENABLED, heardFixEnabled);
+        const saved = await writePrivate(SETTING_HEARD_FIX_ENABLED, heardFixEnabled);
+        if (!saved) {
+          heardFixEnabled = previous;
+          postPanelFeedback(false, "开关没能保存，请重试");
+          return;
+        }
         postPanelFeedback(true, heardFixEnabled ? "已开启用易听成写法纠正转写文本" : "已关闭用易听成写法纠正转写文本");
       }
       return;
@@ -1193,9 +1228,9 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
   featureEnabled = (await readPrivate(SETTING_FEATURE_ENABLED, false)) === true;
   snapshot = (await readPrivate(SETTING_SNAPSHOT, null)) as SettingsSnapshot | null;
   localToken = String((await readPrivate(SETTING_LOCAL_TOKEN, "")) ?? "");
-  // v2 两个开关默认开，只有明确存了 false 才关。
-  suggestEnabled = (await readPrivate(SETTING_SUGGEST_ENABLED, true)) !== false;
-  heardFixEnabled = (await readPrivate(SETTING_HEARD_FIX_ENABLED, true)) !== false;
+  // v2 两个开关默认开，只有明确存了 false（含手改成字符串 "false"）才关。
+  suggestEnabled = toSwitchValue(await readPrivate(SETTING_SUGGEST_ENABLED, true));
+  heardFixEnabled = toSwitchValue(await readPrivate(SETTING_HEARD_FIX_ENABLED, true));
   resolveUpstream();
 
   let lastSettings: AlmaSettings | null = null;

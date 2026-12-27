@@ -17,7 +17,7 @@ export type HeardFixPlan = {
   rules: HeardFixRule[];
   /** 按写法首字符（ASCII 小写）分桶，每个桶内按写法长度降序。 */
   buckets: Map<string, HeardFixRule[]>;
-  /** 被剔除的规则数：写法与任一词条术语相同、或被两个术语同时声明。只给日志与测试看。 */
+  /** 被剔除的规则数：写法与任一词条术语相同、或被两个术语同时声明。写进转写日志的 `heardSkipped` 字段。 */
   skipped: number;
 };
 

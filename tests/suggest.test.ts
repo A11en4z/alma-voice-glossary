@@ -164,6 +164,42 @@ test("validateSuggestItems：等于 name 的 heard 项与重复项被剔除", ()
   assert.deepEqual(items[0].heard, ["和信接口"]);
 });
 
+test("validateSuggestItems：同一批两个候选共享同一个写法时只有先出现的声明它（Nit 1）", () => {
+  const items = validateSuggestItems([
+    { name: "核信接口", note: "", heard: ["和信接口"] },
+    { name: "河信接口", note: "", heard: ["和信接口", "河新接口"] },
+  ]);
+  assert.deepEqual(
+    items.map((item) => item.name),
+    ["核信接口", "河信接口"],
+  );
+  assert.deepEqual(items[0].heard, ["和信接口"], "先出现的那个保留");
+  assert.deepEqual(items[1].heard, ["河新接口"], "重复的写法丢掉，别的写法还在");
+
+  // 大小写不敏感：ASCII 写法同样按 termKey 判重
+  const ascii = validateSuggestItems([
+    { name: "Magpie", heard: ["make pie"] },
+    { name: "Alma", heard: ["MAKE PIE", "Omer"] },
+  ]);
+  assert.deepEqual(ascii[0].heard, ["make pie"]);
+  assert.deepEqual(ascii[1].heard, ["Omer"]);
+
+  // 已在词库的词：唯一的新写法被前面的候选先声明了 → 这一条整条丢弃
+  const existing = [{ term: "河信接口", heard: [] }];
+  const dropped = validateSuggestItems(
+    [
+      { name: "核信接口", heard: ["和信接口"] },
+      { name: "河信接口", heard: ["和信接口"] },
+    ],
+    { existing },
+  );
+  assert.deepEqual(
+    dropped.map((item) => item.name),
+    ["核信接口"],
+    "没有新写法可补的既有词条不再作为候选",
+  );
+});
+
 // ---------------------------------------------------------------------------
 // 调用：并发、超时、失败分类
 // ---------------------------------------------------------------------------
@@ -218,10 +254,18 @@ async function startTextStub(handler: (call: { path: string; body: any }) => Stu
 }
 
 test("createSuggestRunner：请求发到文本生成端点并带上 model / prompt / result_format，能解析 usage", async () => {
+  // 真实 qwen-flash 返回的 output.choices[0].message.content 是字符串（不是数组），主用例按真实形态发。
   const stub = await startTextStub(() => ({
     status: 200,
     body: {
-      output: { choices: [{ message: { content: [{ text: '[{"name":"核信接口","note":"内部接口名","heard":["和信接口"]}]' }] } }] },
+      output: {
+        choices: [
+          {
+            finish_reason: "stop",
+            message: { content: '[{"name":"核信接口","note":"内部接口名","heard":["和信接口"]}]' },
+          },
+        ],
+      },
       usage: { input_tokens: 120, output_tokens: 30 },
     },
   }));
@@ -248,6 +292,53 @@ test("createSuggestRunner：请求发到文本生成端点并带上 model / prom
     assert.equal(runner.running, false);
   } finally {
     await stub.close();
+  }
+});
+
+test("createSuggestRunner：content 是数组形态时同样能取到文本（兼容分段形态，Minor 5）", async () => {
+  const stub = await startTextStub(() => ({
+    status: 200,
+    body: {
+      output: { choices: [{ message: { content: [{ text: '[{"name":"核信接口"' }, { text: ',"heard":["和信接口"]}]' }] } }] },
+      usage: { input_tokens: 10, output_tokens: 5 },
+    },
+  }));
+  try {
+    const runner = createSuggestRunner();
+    const outcome = await runner.run({ text: "帮我核对一下和信接口", terms: [] }, { apiKey: "unit-test-key", endpointUrl: stub.url });
+    assert.equal(outcome.status, "ok");
+    const parsed = extractJsonArray(outcome.rawText);
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(parsed.ok && validateSuggestItems(parsed.items), [
+      { name: "核信接口", note: "", heard: ["和信接口"] },
+    ]);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("createSuggestRunner：字符串模板 content `'[]'` 与空字符串分别记 ok 空数组与 empty", async () => {
+  const emptyArrayStub = await startTextStub(() => ({
+    status: 200,
+    body: { output: { choices: [{ message: { content: "[]" } }] }, usage: { input_tokens: 3, output_tokens: 1 } },
+  }));
+  const emptyStringStub = await startTextStub(() => ({
+    status: 200,
+    body: { output: { choices: [{ message: { content: "" } }] }, usage: { input_tokens: 3, output_tokens: 0 } },
+  }));
+  try {
+    const runner = createSuggestRunner();
+    const none = await runner.run({ text: "文本", terms: [] }, { apiKey: "unit-test-key", endpointUrl: emptyArrayStub.url });
+    assert.equal(none.status, "ok");
+    const parsed = extractJsonArray(none.rawText);
+    assert.deepEqual(parsed, { ok: true, items: [] });
+
+    const blank = await runner.run({ text: "文本", terms: [] }, { apiKey: "unit-test-key", endpointUrl: emptyStringStub.url });
+    assert.equal(blank.status, "error");
+    assert.equal(blank.errorCode, "empty");
+  } finally {
+    await emptyArrayStub.close();
+    await emptyStringStub.close();
   }
 });
 

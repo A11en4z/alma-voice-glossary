@@ -9,9 +9,8 @@ import {
   DEFAULT_WEIGHT,
   DISMISSED_FILE,
   HEARD_MAX_PER_TERM,
-  NOTE_MAX_CHARS,
 } from "./constants.ts";
-import { entryHeard, termKey, validateTerm, writeTextAtomic } from "./glossary.ts";
+import { clampNote, entryHeard, termKey, validateTerm, writeTextAtomic } from "./glossary.ts";
 import type { GlossaryEntry } from "./glossary.ts";
 
 export type Candidate = {
@@ -44,12 +43,6 @@ export function sanitizeCandidateHeard(raw: unknown, name: string): string[] {
     out.push(checked.value);
   }
   return out;
-}
-
-function clampNote(raw: unknown): string {
-  if (typeof raw !== "string") return "";
-  const note = raw.trim();
-  return note.length > NOTE_MAX_CHARS ? note.slice(0, NOTE_MAX_CHARS) : note;
 }
 
 function normalizeTimestamp(raw: unknown, fallback: string): string {
@@ -134,15 +127,15 @@ export function backupCorruptCandidates(file: string = CANDIDATES_FILE, now: Dat
   }
 }
 
-/** 读候选文件；损坏时改名备份并按空候选处理。写路径与面板都用它。 */
+/** 读候选文件；损坏时改名备份并按空候选处理（`reason` 是损坏原因，面板用它提示用户）。写路径与面板都用它。 */
 export function loadCandidates(
   file: string = CANDIDATES_FILE,
   now: Date = new Date(),
-): { entries: Candidate[]; corrupt: boolean; backup: string | null } {
+): { entries: Candidate[]; corrupt: boolean; backup: string | null; reason: string | null } {
   const read = readCandidates(file);
-  if (read.ok) return { entries: read.entries, corrupt: false, backup: null };
+  if (read.ok) return { entries: read.entries, corrupt: false, backup: null, reason: null };
   const backup = backupCorruptCandidates(file, now);
-  return { entries: [], corrupt: true, backup };
+  return { entries: [], corrupt: true, backup, reason: read.reason };
 }
 
 export function writeCandidatesAtomic(entries: Candidate[], file: string = CANDIDATES_FILE): void {
@@ -334,6 +327,8 @@ export type CandidateGlossaryResult = {
 /**
  * 候选加入词库：新术语按默认权重 4、非超级热词、启用写入，带上 heard 与 note；
  * 已有同名术语只补 heard（去重）与空 note，不改动权重、超级热词开关与启用状态。
+ * `updated` 只在词条真的变了的时候为 true（没有新写法、也没有空 note 要补时不算改动），
+ * 这样面板上「补充已有词条 N 条」与写盘是否发生一致。
  */
 export function mergeCandidateIntoGlossary(entries: GlossaryEntry[], candidate: CandidateInput): CandidateGlossaryResult {
   const name = candidate.name.trim();
@@ -353,6 +348,9 @@ export function mergeCandidateIntoGlossary(entries: GlossaryEntry[], candidate: 
   if (heard.length === 0) delete next.heard;
   const currentNote = typeof current.note === "string" ? current.note.trim() : "";
   if (currentNote === "" && note !== "") next.note = note;
+  if (JSON.stringify(next) === JSON.stringify(current)) {
+    return { entries, added: false, updated: false };
+  }
   const nextEntries = [...entries];
   nextEntries[at] = next;
   return { entries: nextEntries, added: false, updated: true };

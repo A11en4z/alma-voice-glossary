@@ -192,6 +192,7 @@ test("loadCandidates：损坏文件改名为 candidates.corrupt-<时间戳>.json
     const loaded = loadCandidates(file, new Date("2026-12-27T07:30:00.000Z"));
     assert.deepEqual(loaded.entries, []);
     assert.equal(loaded.corrupt, true);
+    assert.equal(loaded.reason, "JSON 解析失败", "损坏原因给面板横幅用（Nit 6）");
     assert.ok(String(loaded.backup).endsWith(path.join("candidates.corrupt-20261227T073000Z.json")));
     assert.equal(fs.existsSync(file), false, "原文件被改名，不是复制");
     assert.equal(fs.readFileSync(String(loaded.backup), "utf-8"), "{ broken");
@@ -289,6 +290,16 @@ test("mergeCandidateIntoGlossary：已有同名术语只补 heard 与空 note，
   );
   assert.equal(withNote.entries[0].note, "原来的说明");
   assert.equal(withNote.entries[0].heard, undefined, "没有 heard 时不写空数组");
+  assert.equal(withNote.updated, false, "什么都没变时不算改动（写盘会被跳过）");
+});
+
+test("mergeCandidateIntoGlossary：候选没有带来新写法也没有空说明可补时 updated 为 false（Nit 3）", () => {
+  const existing = [entry("核信接口", { heard: ["和信接口"], note: "内部接口名" })];
+  const nothingNew = mergeCandidateIntoGlossary(existing, { name: "核信接口", note: "新说明", heard: ["和信接口"] });
+  assert.equal(nothingNew.added, false);
+  assert.equal(nothingNew.updated, false, "没有新写法、说明也不空：不改词条");
+  assert.deepEqual(nothingNew.entries, existing);
+  assert.equal(nothingNew.entries[0], existing[0], "没改动时原样返回同一个对象");
 });
 
 test("removeCandidatesByName：按 termKey 移除已加入或已忽略的候选", () => {

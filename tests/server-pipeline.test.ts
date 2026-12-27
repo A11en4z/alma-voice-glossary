@@ -12,6 +12,7 @@ import { MODEL_FALLBACK, MODEL_PRIMARY } from "../plugin/constants.ts";
 import { writeGlossaryAtomic } from "../plugin/glossary.ts";
 import type { GlossaryEntry } from "../plugin/glossary.ts";
 import { createTranscriptionServer } from "../plugin/server.ts";
+import type { TranscribedInfo } from "../plugin/server.ts";
 import { StatusState } from "../plugin/state.ts";
 import { buildSilentWav } from "../plugin/upstream.ts";
 
@@ -138,7 +139,7 @@ async function setup(
     serverOptions?: Record<string, unknown>;
     /** 「用易听成写法纠正转写文本」开关，默认开。 */
     heardFixEnabled?: boolean;
-    onTranscribed?: (info: { text: string; tier: string; language: string }) => void;
+    onTranscribed?: (info: TranscribedInfo) => void;
   } = {},
 ) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vg-pipeline-test-"));
@@ -834,6 +835,7 @@ test("流水线：响应文本经过易听成写法纠正，日志多一个 fixe
     const log = env.transcribeLog();
     assert.equal(log.fixed, 2, "日志只多一个替换次数");
     assert.equal(log.tier, "enhanced");
+    assert.equal(log.heardSkipped, 0, "没有规则被剔除时 heardSkipped 是 0");
     // 日志里不出现转写文本与词条内容
     const raw = fs.readFileSync(env.logFile, "utf-8");
     assert.ok(!raw.includes("和信接口"));
@@ -867,6 +869,7 @@ test("流水线：关掉易听成写法纠正后同一请求不替换，fixed �
     assert.equal(response.status, 200);
     assert.equal(response.json.text, "把和信接口的配置核对一下", "开关关闭时文本原样返回");
     assert.equal(env.transcribeLog().fixed, 0);
+    assert.equal(env.transcribeLog().heardSkipped, 0, "开关关闭时不建规则，heardSkipped 记 0");
   } finally {
     await env.teardown();
   }
@@ -884,7 +887,28 @@ test("流水线：写法与任一词条术语相同或被两个术语声明时�
     const response = await env.transcribe();
     assert.equal(response.status, 200);
     assert.equal(response.json.text, "乙和和信接口");
-    assert.equal(env.transcribeLog().fixed, 0);
+    const log = env.transcribeLog();
+    assert.equal(log.fixed, 0);
+    // skipped 现在会写进日志：甲（与术语同名）、核信接口与河信接口（歧义）各一条（Minor 3）
+    assert.equal(log.heardSkipped, 3, "被剔除的规则数进日志，用户能看出规则被压掉");
+  } finally {
+    await env.teardown();
+  }
+});
+
+test("流水线：停用词条声明过的写法同样计入歧义，heardSkipped 如实记录", async () => {
+  const entries: GlossaryEntry[] = [
+    { term: "核信接口", weight: 4, superHot: false, enabled: true, heard: ["和信接口"] },
+    { term: "河信接口", weight: 4, superHot: false, enabled: false, heard: ["和信接口"] },
+  ];
+  const env = await setup(() => primaryOk("和信接口"), entries);
+  try {
+    const response = await env.transcribe();
+    assert.equal(response.status, 200);
+    assert.equal(response.json.text, "和信接口", "歧义不猜，不替换");
+    const log = env.transcribeLog();
+    assert.equal(log.fixed, 0);
+    assert.equal(log.heardSkipped, 1);
   } finally {
     await env.teardown();
   }
@@ -902,7 +926,7 @@ test("流水线：术语库损坏时不做纠正也不报错，仍返回 200", a
 });
 
 test("流水线：onTranscribed 在响应写出之后触发并拿到纠正后的文本，回调抛错不影响响应（AC14 接缝）", async () => {
-  const seen: Array<{ text: string; tier: string; language: string }> = [];
+  const seen: Array<{ text: string; tier: string; language: string; responseEnded: boolean }> = [];
   const env = await setup(() => primaryOk("把和信接口补上"), HEARD_ENTRIES, {
     onTranscribed: (info) => {
       seen.push(info);
@@ -914,11 +938,48 @@ test("流水线：onTranscribed 在响应写出之后触发并拿到纠正后的
     assert.equal(response.status, 200);
     assert.equal(response.json.text, "把核信接口补上");
     await waitFor(() => seen.length === 1, 2000, "onTranscribed 触发");
-    assert.deepEqual(seen[0], { text: "把核信接口补上", tier: "enhanced", language: "zh" });
+    assert.deepEqual(seen[0], { text: "把核信接口补上", tier: "enhanced", language: "zh", responseEnded: true });
     await sleep(30);
     assert.equal(seen.length, 1, "只触发一次");
   } finally {
     await env.teardown();
+  }
+});
+
+test("流水线：onTranscribed 不在响应路径上——回调触发时响应已经写完（主链路与降级链路）(Minor 4)", async () => {
+  // 把回调挪到 sendJson 之前时 `responseEnded`（取 res.writableEnded）会变成 false，这条断言就会红。
+  const seen: Array<{ label: string; responseEnded: boolean }> = [];
+  const record = (label: string) => (info: { responseEnded: boolean }) => {
+    seen.push({ label, responseEnded: info.responseEnded });
+  };
+
+  const primary = await setup(() => primaryOk("主链路文本"), HEARD_ENTRIES, { onTranscribed: record("primary") });
+  try {
+    const response = await primary.transcribe();
+    assert.equal(response.status, 200);
+    assert.equal(response.json.text, "主链路文本");
+    await waitFor(() => seen.length === 1, 2000, "onTranscribed 触发");
+    assert.equal(seen[0].label, "primary");
+    assert.equal(seen[0].responseEnded, true, "回调触发时响应已经写完");
+  } finally {
+    await primary.teardown();
+  }
+
+  seen.length = 0;
+  const fallback = await setup(
+    (call) => (call.model === MODEL_FALLBACK ? fallbackOk("降级文本") : { status: 500, body: {} }),
+    HEARD_ENTRIES,
+    { onTranscribed: record("fallback") },
+  );
+  try {
+    const response = await fallback.transcribe();
+    assert.equal(response.status, 200);
+    assert.equal(response.json.text, "降级文本");
+    await waitFor(() => seen.length === 1, 2000, "降级链路的 onTranscribed 触发");
+    assert.equal(seen[0].label, "fallback");
+    assert.equal(seen[0].responseEnded, true, "降级链路同样在响应写出之后触发");
+  } finally {
+    await fallback.teardown();
   }
 });
 

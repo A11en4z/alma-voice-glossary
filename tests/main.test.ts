@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import { MODEL_PRIMARY, SUGGEST_MODEL } from "../plugin/constants.ts";
 import { writeCandidatesAtomic } from "../plugin/candidates.ts";
-import { activate } from "../plugin/main.ts";
+import { activate, toSwitchValue } from "../plugin/main.ts";
 import type { PluginDeps } from "../plugin/main.ts";
 import { buildSilentWav, resolveUpstreamEndpoint } from "../plugin/upstream.ts";
 
@@ -185,6 +185,8 @@ async function startUpstreamStub() {
     suggestText: "[]",
     suggestHang: false,
     suggestAborted: 0,
+    // 真实 qwen-flash 的 content 是字符串；置 true 时改发数组形态（兼容形态用）。
+    suggestContentArray: false,
   };
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -213,7 +215,17 @@ async function startUpstreamStub() {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
-            output: { choices: [{ message: { content: [{ text: state.suggestText }] } }] },
+            output: {
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: {
+                    // 默认按真实 qwen-flash 的形态发字符串 content（数组形态另设开关）
+                    content: state.suggestContentArray ? [{ text: state.suggestText }] : state.suggestText,
+                  },
+                },
+              ],
+            },
             usage: { input_tokens: 120, output_tokens: 30 },
           }),
         );
@@ -1711,6 +1723,194 @@ test("编排：dispose 中止在途的候选提取，不被 8 秒超时拖住", 
     await h.dispose();
     assert.ok(Date.now() - started < 2000, "dispose 不等候选提取超时");
     await waitFor(() => h.upstream.suggestAborted >= 1, 2000, "在途提取被中止");
+    await sleep(80);
+    assert.equal(h.suggestLogLines().length, 0, "被 dispose 中止的提取不再补写 suggest 日志（Nit 5）");
+  } finally {
+    await h.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v2 审查 Minor / Nit（round 1）：开关持久化失败、说明截断、候选共享写法等
+// ---------------------------------------------------------------------------
+
+test("编排：面板写入的说明同样截断到 60 个字符（Minor 1）", async () => {
+  const h = await setup();
+  try {
+    const panel = h.panels[0];
+    await panel.emit({ type: "add", term: "核信接口" });
+    await panel.emit({ type: "update", term: "核信接口", note: "说".repeat(80) });
+    const entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.equal(entries[0].note.length, 60, "面板 update{note} 与候选写入、读盘同一口径");
+    const state = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.equal(state.glossary.entries[0].note, "说".repeat(60));
+
+    // 说明不是字符串时如实拒绝
+    await panel.emit({ type: "update", term: "核信接口", note: 42 });
+    assert.ok(panel.posted.some((item: any) => item.type === "feedback" && item.text.includes("说明必须是字符串")));
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：两个开关持久化失败时回滚内存值并如实反馈，不回「已开启/已关闭」（Minor 2）", async () => {
+  const h = await setup();
+  try {
+    const panel = h.panels[0];
+    const original = h.context.settings.update;
+    h.context.settings.update = async () => {
+      throw new Error("settings store unavailable");
+    };
+    try {
+      await panel.emit({ type: "setSuggestEnabled", enabled: false });
+      let feedback = panel.posted.filter((item: any) => item.type === "feedback").pop();
+      assert.equal(feedback.ok, false);
+      assert.equal(feedback.text, "开关没能保存，请重试");
+      assert.equal(h.store.has("suggestEnabled"), false, "没写进私有设置");
+      let state = panel.posted.filter((item: any) => item.type === "state").pop();
+      assert.deepEqual(state.settings, { suggestEnabled: true, heardFixEnabled: true }, "内存里的开关回到原值");
+
+      await panel.emit({ type: "setHeardFixEnabled", enabled: false });
+      feedback = panel.posted.filter((item: any) => item.type === "feedback").pop();
+      assert.equal(feedback.ok, false);
+      assert.equal(feedback.text, "开关没能保存，请重试");
+      state = panel.posted.filter((item: any) => item.type === "state").pop();
+      assert.equal(state.settings.heardFixEnabled, true, "内存里的开关回到原值");
+    } finally {
+      h.context.settings.update = original;
+    }
+
+    // 存储恢复后开关又能正常切换
+    await panel.emit({ type: "setSuggestEnabled", enabled: false });
+    assert.equal(h.store.get("suggestEnabled"), false);
+    const saved = panel.posted.filter((item: any) => item.type === "feedback").pop();
+    assert.equal(saved.ok, true);
+    assert.ok(saved.text.includes("已关闭转写后自动推荐候选词"));
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：同一批两个候选共享同一个写法时只有先出现的留 heard，加入所选不再整批被拒（Nit 1）", async () => {
+  const h = await setup();
+  try {
+    await h.enable();
+    h.upstream.suggestText = JSON.stringify([
+      { name: "核信接口", note: "内部接口名", heard: ["和信接口"] },
+      { name: "河信接口", note: "", heard: ["和信接口"] },
+    ]);
+    await h.transcribe();
+    await h.waitForSuggestLog();
+
+    const saved = JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8")).entries;
+    assert.deepEqual(
+      saved.map((item: any) => item.name),
+      ["核信接口", "河信接口"],
+    );
+    assert.deepEqual(saved[0].heard, ["和信接口"]);
+    assert.deepEqual(saved[1].heard, [], "重复写法在提取校验阶段就丢掉，留到加入时会被整批拒掉");
+
+    // 两条一起加入：成功，词库里两条都在，第二条不带 heard
+    const panel = h.panels[0];
+    await panel.emit({ type: "candidateAdd", names: ["核信接口", "河信接口"] });
+    const feedback = panel.posted.filter((item: any) => item.type === "feedback").pop();
+    assert.equal(feedback.ok, true);
+    const entries = JSON.parse(fs.readFileSync(h.glossaryFile, "utf-8")).entries;
+    assert.deepEqual(
+      entries.map((item: any) => item.term),
+      ["核信接口", "河信接口"],
+    );
+    assert.deepEqual(entries[0].heard, ["和信接口"]);
+    assert.equal("heard" in entries[1], false);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：候选没有带来新内容时如实说词库未改动（Nit 3）", async () => {
+  const h = await setup();
+  try {
+    fs.writeFileSync(
+      h.glossaryFile,
+      JSON.stringify({
+        version: 1,
+        entries: [{ term: "核信接口", weight: 4, superHot: false, enabled: true, heard: ["和信接口"], note: "内部接口名" }],
+      }),
+      "utf-8",
+    );
+    const glossaryBefore = fs.readFileSync(h.glossaryFile, "utf-8");
+    writeCandidatesAtomic([candidateEntry()], h.candidatesFile);
+
+    const panel = h.panels[0];
+    await panel.emit({ type: "candidateAdd", names: ["核信接口"] });
+    const feedback = panel.posted.filter((item: any) => item.type === "feedback").pop();
+    assert.equal(feedback.ok, true);
+    assert.ok(feedback.text.includes("词库未改动"));
+    assert.equal(fs.readFileSync(h.glossaryFile, "utf-8"), glossaryBefore, "没有变化时不写盘");
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8")).entries.map((item: any) => item.name),
+      [],
+      "候选仍从候选区移除（内容已在词库里）",
+    );
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：面板状态带候选文件损坏原因，面板据此提示（Nit 6）", async () => {
+  const h = await setup();
+  try {
+    fs.writeFileSync(h.candidatesFile, "{ broken", "utf-8");
+    const panel = h.panels[0];
+    await panel.emit({ type: "ready" });
+    const state = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.equal(state.candidates.corrupt, true);
+    assert.equal(state.candidates.reason, "JSON 解析失败");
+    assert.deepEqual(state.candidates.entries, []);
+    // 面板模板里有对应横幅元素
+    assert.ok(String(panel.html).includes('id="cand-banner"'), "面板有候选文件损坏横幅");
+
+    // 没有损坏时候选状态是干净的
+    writeCandidatesAtomic([candidateEntry()], h.candidatesFile);
+    await panel.emit({ type: "refresh" });
+    const clean = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.equal(clean.candidates.corrupt, false);
+    assert.equal(clean.candidates.reason, null);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：文本模型返回数组形态 content 时同样能提取候选（兼容形态）", async () => {
+  const h = await setup();
+  try {
+    await h.enable();
+    h.upstream.suggestContentArray = true;
+    h.upstream.suggestText = JSON.stringify([{ name: "核信接口", note: "内部接口名", heard: ["和信接口"] }]);
+    const response = await h.transcribe();
+    assert.equal(response.status, 200);
+    const log = await h.waitForSuggestLog();
+    assert.equal(log.candidates, 1);
+    assert.equal(log.errorCode, null);
+    const saved = JSON.parse(fs.readFileSync(h.candidatesFile, "utf-8")).entries;
+    assert.deepEqual(saved.map((item: any) => item.name), ["核信接口"]);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：两个开关的读盘口径——只有明确 false（含字符串 \"false\"）才关（Nit 8）", async () => {
+  const h = await setup({ store: { suggestEnabled: "false", heardFixEnabled: "true" } });
+  try {
+    const panel = h.panels[0];
+    await panel.emit({ type: "ready" });
+    const state = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.deepEqual(state.settings, { suggestEnabled: false, heardFixEnabled: true });
+    assert.equal(toSwitchValue("false"), false);
+    assert.equal(toSwitchValue(false), false);
+    assert.equal(toSwitchValue("true"), true);
+    assert.equal(toSwitchValue(undefined), true);
+    assert.equal(toSwitchValue("乱写的"), true, "意外值按默认开处理");
   } finally {
     await h.teardown();
   }

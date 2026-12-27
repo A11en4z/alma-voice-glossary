@@ -8,7 +8,7 @@
 ## Commands
 
 - `node scripts/install.mjs` — 把 `plugin/` 下的文件复制到 `~/.config/alma/plugins/voice-glossary/`（已存在则覆盖），并打印 refresh 命令。仓库的 `plugin/` 是唯一事实来源，改完源码要重新跑它再 refresh。
-- `node --test tests/` — 跑全部单测（10 个测试文件 187 项，含 v2 的 `tests/heard-fix.test.ts`、`tests/candidates.test.ts`、`tests/suggest.test.ts`）。Node 24 的类型擦除直接导入 `plugin/` 里的模块，不依赖 Alma、不联网、不计费、不占用 23901、不写 `~/.config/alma/voice-glossary`。单个文件用 `node --test tests/glossary.test.ts`；`tests/index.js` 只是让目录参数在 Node 24 上能跑（Node 24 把 `--test` 的位置参数当 glob）。`tests/main.test.ts` 用假 context 加回环假 `/api/settings` 服务与上游桩覆盖 `main.ts` 的编排层（含启动期 API 未就绪的重试与后台复查、v2 的候选提取与面板候选区）。
+- `node --test tests/` — 跑全部单测（10 个测试文件 202 项，含 v2 的 `tests/heard-fix.test.ts`、`tests/candidates.test.ts`、`tests/suggest.test.ts`）。Node 24 的类型擦除直接导入 `plugin/` 里的模块，不依赖 Alma、不联网、不计费、不占用 23901、不写 `~/.config/alma/voice-glossary`。单个文件用 `node --test tests/glossary.test.ts`；`tests/index.js` 只是让目录参数在 Node 24 上能跑（Node 24 把 `--test` 的位置参数当 glob）。`tests/main.test.ts` 用假 context 加回环假 `/api/settings` 服务与上游桩覆盖 `main.ts` 的编排层（含启动期 API 未就绪的重试与后台复查、v2 的候选提取与面板候选区）。
 - `curl -fsS -X POST http://127.0.0.1:23001/api/plugins/refresh` — 改完插件源码后让 Alma 重新编译并激活插件。插件由 Alma 内置 Bun 编译到 `%APPDATA%\alma\plugin-cache`，改源码不会自动生效；端口取 `ALMA_PORT`，默认 23001。
 - `curl -fsS http://127.0.0.1:23001/api/plugins/voice-glossary` — 查插件状态，`status` 应为 `enabled`、`enabled` 为 true 且没有 `error` 字段；`settings` 里是插件私有设置（`featureEnabled`、快照、本地 token）。
 - `curl -fsS -X POST http://127.0.0.1:23001/api/plugins/execute-command -H 'Content-Type: application/json' -d '{"commandId":"voice-glossary.enable","args":[]}'` — 启用命令，会调一次百炼做连通校验（付费约 0.0003 美元）；把 `commandId` 换成 `voice-glossary.disable`、`voice-glossary.openPanel`、`voice-glossary.import`、`voice-glossary.export` 分别是停用、打开面板、导入、导出。
@@ -47,7 +47,7 @@ Read only the documents needed for the task. Current progress belongs in `MEMORY
 - 状态栏只显示四种固定文本之一：`术语库增强`、`直连降级（无热词）`、`未启用`、`错误：<原因>`。降级态不附原因，原因只进 tooltip 与日志。
 - 测试接缝只有环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM`，值必须匹配 `^http://(127\.0\.0\.1|localhost):\d+$`，不匹配时忽略并 `logger.warn`。它不进清单、插件设置与面板，必须在 Alma 启动前设好。
 - 不使用任何 OpenAI/GPT/Codex 相关服务与工具，插件内不调本地 whisper。
-- `heard` 不进 `vocabulary`、不占 2000 与 50 的额度，它只用于面板展示与返回文本的精确替换。替换只对启用词条生效，只做精确匹配（中文子串、ASCII 整词边界且大小写不敏感）；写法与任一词条术语相同、或被两个术语同时声明时不替换。
+- `heard` 不进 `vocabulary`、不占 2000 与 50 的额度，它只用于面板展示与返回文本的精确替换。替换只对启用词条生效，只做精确匹配（中文子串、ASCII 整词边界且大小写不敏感）；写法与任一词条术语相同、或被两个术语同时声明时不替换（歧义判断含停用词条的声明；被剔除的规则数写进转写日志的 `heardSkipped`）。
 - 候选词只推荐、不自动写词库，加入必须由用户在面板勾选。`candidates.json` 只存 name、note、heard、计数与时间，不存转写原文。
 - 候选提取在响应写出之后异步执行，同一时刻只跑一次，失败只写一行 `event=suggest` 日志，不改状态栏、不弹通知。
 - 测试桩要同时处理识别端点与文本生成端点两条路径，按请求路径与请求体的 `model` 字段区分。

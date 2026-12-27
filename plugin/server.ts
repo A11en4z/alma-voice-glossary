@@ -224,6 +224,11 @@ export type TranscribedInfo = {
   text: string;
   tier: "enhanced" | "fallback";
   language: string;
+  /**
+   * 触发回调时 HTTP 响应是否已经写完。设计契约要求恒为 true（回调只在 `res.end` 的完成回调里触发，
+   * 不在响应路径上）；单测用这个字段抓住「把回调挪到响应写出之前」的改动。
+   */
+  responseEnded: boolean;
 };
 
 export type ServerDeps = {
@@ -579,6 +584,8 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
     let superHotwords = 0;
     // 易听成写法纠正规则：读盘之后构建一次，只取启用词条；开关关闭时不构建。
     let fixPlan: HeardFixPlan | null = null;
+    // 被剔除的规则数（写法与术语同名、写法被两个术语声明）：只记进日志的 heardSkipped，不写词条内容。
+    let heardSkipped = 0;
     if (!glossary.ok) {
       const backup = backupCorruptGlossary(glossaryFile, now());
       state.onGlossaryCorrupt(STATUS_TEXT_GLOSSARY_CORRUPT);
@@ -595,11 +602,14 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
       vocabulary = built.vocabulary ?? null;
       hotwords = built.hotwords;
       superHotwords = built.superHotwords;
-      if (runtime.heardFixEnabled) fixPlan = buildHeardFixRules(glossary.entries);
+      if (runtime.heardFixEnabled) {
+        fixPlan = buildHeardFixRules(glossary.entries);
+        heardSkipped = fixPlan.skipped;
+      }
     }
 
     // hotwords / superHotwords 记本次请求按术语库生成并注入主链路的数量；降级链路本身不带热词。
-    // fixed 记本次易听成写法替换次数，不记文本。
+    // fixed 记本次易听成写法替换次数，不记文本；heardSkipped 记被剔除的纠正规则数（歧义/与术语同名）。
     const baseLog = (): LogRecord => ({
       ts: startedAt.toISOString(),
       audioMs,
@@ -608,6 +618,7 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
       hotwords,
       superHotwords,
       fixed: 0,
+      heardSkipped,
       localMs: 0,
       upstreamMs: 0,
       inputTokens: null as number | null,
@@ -732,9 +743,15 @@ export function createTranscriptionServer(deps: ServerDeps): TranscriptionServer
           degraded: tier === "fallback",
         });
         // 候选词提取在响应写出之后触发，不在响应路径上等待模型；回调异常全部吞掉。
+        // `responseEnded` 在响应写出之前调用时是 false，单测用它抓住把回调挪到响应路径上的改动。
         const notifyTranscribed = () => {
           try {
-            deps.onTranscribed?.({ text: finalText, tier, language: languageValue });
+            deps.onTranscribed?.({
+              text: finalText,
+              tier,
+              language: languageValue,
+              responseEnded: res.writableEnded,
+            });
           } catch (error) {
             try {
               deps.log?.(`转写后回调异常：${redactSummary(describeError(error))}`);

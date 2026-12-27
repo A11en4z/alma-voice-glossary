@@ -230,6 +230,7 @@
       <h2 class="grow">候选词条</h2>
       <span id="cand-counts" class="muted"></span>
     </div>
+    <div id="cand-banner" class="banner" hidden></div>
     <div id="candidates" class="list"></div>
     <div id="cand-empty" class="muted" style="margin-top: 8px">没有新的候选词</div>
     <div class="row" style="margin-top: 8px">
@@ -294,12 +295,36 @@
     }
   }
 
-  /* 易听成写法输入：按逗号、顿号、竖线、分号与换行切分。 */
+  /* 易听成写法输入：按逗号、顿号、竖线、分号与换行切分；写法本身带这些字符时用反斜杠转义，
+     这样回填与解析可逆（否则带顿号的写法一回填就会被切成两项）。 */
   function splitHeard(value) {
-    return String(value || "")
-      .split(/[,，、|｜;；\n\r]+/)
-      .map(function (item) { return item.trim(); })
-      .filter(function (item) { return item !== ""; });
+    var text = String(value || "");
+    var items = [];
+    var current = "";
+    for (var i = 0; i < text.length; i += 1) {
+      var ch = text.charAt(i);
+      if (ch === "\\" && i + 1 < text.length) {
+        current += text.charAt(i + 1);
+        i += 1;
+        continue;
+      }
+      if (ch === "," || ch === "，" || ch === "、" || ch === "|" || ch === "｜" || ch === ";" || ch === "；" || ch === "\n" || ch === "\r") {
+        if (current.trim() !== "") items.push(current.trim());
+        current = "";
+        continue;
+      }
+      current += ch;
+    }
+    if (current.trim() !== "") items.push(current.trim());
+    return items;
+  }
+
+  function joinHeard(list) {
+    return list
+      .map(function (item) {
+        return String(item).replace(/([\\,，、|｜;；])/g, "\\$1");
+      })
+      .join("、");
   }
 
   function entryRow(entry) {
@@ -372,8 +397,9 @@
     }
     var heardInput = document.createElement("input");
     heardInput.type = "text";
-    heardInput.value = heard.join("、");
+    heardInput.value = joinHeard(heard);
     heardInput.placeholder = "易听成写法（可选）";
+    heardInput.title = "多个写法用顿号或逗号分隔；写法本身带这些字符时前面加反斜杠";
     heardInput.setAttribute("aria-label", "易听成写法");
     heardInput.addEventListener("change", function () {
       host.postMessage({ type: "update", term: entry.term, heard: splitHeard(heardInput.value) });
@@ -500,6 +526,15 @@
     var candidateList = $("candidates");
     candidateList.replaceChildren();
     for (var c = 0; c < candidateEntries.length; c += 1) candidateList.appendChild(candidateRow(candidateEntries[c]));
+    var candBanner = $("cand-banner");
+    if (candidates.corrupt) {
+      candBanner.textContent =
+        "候选文件损坏：" + (candidates.reason || "格式不符") + "。已把它改名备份并按空候选处理，下次转写会重新提取。";
+      candBanner.hidden = false;
+    } else {
+      candBanner.hidden = true;
+      candBanner.textContent = "";
+    }
     $("cand-empty").hidden = candidateEntries.length !== 0;
     $("cand-counts").textContent = candidateEntries.length > 0 ? "共 " + (Number(candidates.total) || candidateEntries.length) + " 条" : "";
     updateCandidateButtons();
