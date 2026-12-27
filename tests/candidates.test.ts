@@ -168,6 +168,21 @@ test("selectPanelCandidates：默认门槛是 CANDIDATE_MIN_COUNT（3），空�
   assert.deepEqual(selectPanelCandidates([]), { entries: [], shown: 0, pending: 0 });
 });
 
+test("selectPanelCandidates：缺 heard 字段的条目与过滤同口径，不抛错（Minor 2）", () => {
+  // 外部编辑器手写的候选条目可能完全没有 heard 字段；过滤一行容忍它，排序也得容忍。
+  const broken = (name: string, count: number) =>
+    ({ name, note: "", count, firstSeen: "2026-12-27T07:30:00.000Z", lastSeen: "2026-12-27T07:30:00.000Z" }) as unknown as Candidate;
+  const entries = [broken("b", 5), broken("a", 6), broken("c", 6), broken("d", 1)];
+  const selected = selectPanelCandidates(entries, 3);
+  assert.deepEqual(
+    selected.entries.map((item) => item.name),
+    ["a", "c", "b"],
+    "缺 heard 按空处理（不直通门槛），按次数降序、次数相同按 termKey 升序",
+  );
+  assert.equal(selected.shown, 3);
+  assert.equal(selected.pending, 1, "次数不够且没有 heard 的算待达标");
+});
+
 // ---------------------------------------------------------------------------
 // 读盘、写盘与损坏处理
 // ---------------------------------------------------------------------------

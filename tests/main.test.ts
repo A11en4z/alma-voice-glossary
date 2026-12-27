@@ -10,7 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { MODEL_PRIMARY, SUGGEST_MODEL } from "../plugin/constants.ts";
+import { CANDIDATES_MAX, MODEL_PRIMARY, SUGGEST_MODEL } from "../plugin/constants.ts";
 import { writeCandidatesAtomic } from "../plugin/candidates.ts";
 import { activate, toSwitchValue } from "../plugin/main.ts";
 import type { PluginDeps } from "../plugin/main.ts";
@@ -1473,7 +1473,10 @@ test("编排：转写后异步提取候选，写候选文件、写一行 suggest
     assert.equal(state.candidates.pending, 2, "没到门槛的候选留在文件里，面板写待达标条数");
     assert.equal(state.candidates.minCount, 3);
     assert.deepEqual(state.candidates.entries, []);
-    assert.ok(String(panel.html).includes("出现 3 次以上"), "面板卡片写明门槛");
+    assert.ok(String(panel.html).includes("次以上"), "面板卡片写明门槛");
+    assert.ok(String(panel.html).includes("minCount"), "门槛文案由 minCount 拼出");
+    assert.ok(String(panel.html).includes("候选词只推荐不自动写入"), "卡片静态节点保留不含量化信息的半句");
+    assert.ok(!String(panel.html).includes("出现 3 次以上"), "门槛文案只有一处来源，静态节点不再写死次数（Nit 6）");
 
     // 第 2 次提取：次数变 2，面板仍不显示
     await h.transcribe();
@@ -1898,6 +1901,26 @@ test("编排：同一批两个候选共享同一个写法时只有先出现的�
     );
     assert.deepEqual(entries[0].heard, ["和信接口"]);
     assert.deepEqual(entries[1].heard, ["河新接口"]);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("编排：候选文件超量时 shown 与 entries 一起按 CANDIDATES_MAX 封顶（Nit 1）", async () => {
+  const h = await setup();
+  try {
+    const many = Array.from({ length: CANDIDATES_MAX + 5 }, (_, index) =>
+      candidateEntry({ name: `候选${index}`, heard: [], count: 3 }),
+    );
+    writeCandidatesAtomic(many, h.candidatesFile);
+
+    const panel = h.panels[0];
+    await panel.emit({ type: "ready" });
+    const state = panel.posted.filter((item: any) => item.type === "state").pop();
+    assert.equal(state.candidates.total, CANDIDATES_MAX + 5);
+    assert.equal(state.candidates.shown, CANDIDATES_MAX, "shown 跟着封顶后的条数走");
+    assert.equal(state.candidates.entries.length, CANDIDATES_MAX);
+    assert.equal(state.candidates.pending, 0);
   } finally {
     await h.teardown();
   }

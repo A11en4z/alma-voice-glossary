@@ -237,7 +237,7 @@
       <button id="cand-add" type="button" disabled>加入所选（0）</button>
       <button id="cand-dismiss" type="button" disabled>忽略所选</button>
     </div>
-    <div id="cand-hint" class="muted" style="margin-top: 6px">出现 3 次以上的词、或词库里的词被听错时才会出现在这里。候选词只推荐不自动写入，勾选后加入词库，忽略过的名字不再推荐。</div>
+    <div id="cand-hint" class="muted" style="margin-top: 6px">候选词只推荐不自动写入，勾选后加入词库，忽略过的名字不再推荐。</div>
   </section>
 
   <section class="card">
@@ -265,6 +265,9 @@
   var entries = [];
   var limits = { maxEntries: 500, maxHotwords: 2000, maxSuperHotwords: 50, weights: [1, 5], defaultWeight: 4 };
   var feedbackTimer = null;
+  // 候选卡片的静态文案只写不含量化信息的半句；门槛与待达标条数由 renderState 按 minCount 拼在它前面，
+  // 这样门槛文案只有一处来源（不再有首屏静态文案与动态文案两处「3 次」要同步）。
+  var candHintBase = $("cand-hint").textContent;
 
   function weightRange() {
     var w = limits && limits.weights && limits.weights.length === 2 ? limits.weights : [1, 5];
@@ -536,7 +539,7 @@
       candBanner.textContent = "";
     }
     $("cand-empty").hidden = candidateEntries.length !== 0;
-    var minCount = Number(candidates.minCount) || 3;
+    var minCount = typeof candidates.minCount === "number" && candidates.minCount > 0 ? candidates.minCount : 3;
     var shown = typeof candidates.shown === "number" ? candidates.shown : candidateEntries.length;
     var pending = Number(candidates.pending) || 0;
     var total = Number(candidates.total) || candidateEntries.length;
@@ -546,7 +549,7 @@
     $("cand-counts").textContent = total > 0 ? "共 " + shown + " 条达标" : "";
     var hint = "出现 " + minCount + " 次以上的词、或词库里的词被听错时才会出现在这里";
     if (pending > 0) hint += "；另有 " + pending + " 条出现不足 " + minCount + " 次，达标后出现";
-    hint += "。候选词只推荐不自动写入，勾选后加入词库，忽略过的名字不再推荐。";
+    hint += "。" + candHintBase;
     $("cand-hint").textContent = hint;
     updateCandidateButtons();
   }

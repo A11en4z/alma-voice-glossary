@@ -224,17 +224,21 @@ export function selectPanelCandidates(entries: Candidate[], minCount: number = C
   const passed: Candidate[] = [];
   let pending = 0;
   for (const candidate of entries) {
-    const hasHeard = Array.isArray(candidate.heard) && candidate.heard.length > 0;
-    if (hasHeard || candidate.count >= minCount) passed.push(candidate);
+    if (hasHeard(candidate) || candidate.count >= minCount) passed.push(candidate);
     else pending += 1;
   }
   passed.sort(comparePanelCandidates);
   return { entries: passed, shown: passed.length, pending };
 }
 
+/** 过滤与排序共用同一判定：`heard` 非空（缺失/非数组按空处理，容忍外部编辑器手写的候选条目）。 */
+function hasHeard(candidate: Candidate): boolean {
+  return Array.isArray(candidate.heard) && candidate.heard.length > 0;
+}
+
 function comparePanelCandidates(a: Candidate, b: Candidate): number {
-  const aHeard = a.heard.length > 0 ? 0 : 1;
-  const bHeard = b.heard.length > 0 ? 0 : 1;
+  const aHeard = hasHeard(a) ? 0 : 1;
+  const bHeard = hasHeard(b) ? 0 : 1;
   if (aHeard !== bHeard) return aHeard - bHeard;
   if (a.count !== b.count) return b.count - a.count;
   const aKey = termKey(a.name);

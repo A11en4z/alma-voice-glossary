@@ -105,6 +105,23 @@ test("SUGGEST_SYSTEM_PROMPT：只提冷门易错专名，写明排除清单与 h
   assert.ok(SUGGEST_SYSTEM_PROMPT.includes("包含 name 本身"), "heard 不放包含 name 本身的片段");
 });
 
+test("SUGGEST_SYSTEM_PROMPT：第 1 条写明词库术语错写是例外，非词库候选 heard 给空数组（Minor 3）", () => {
+  // 第 1 条「name 必须是文本里有的词」与第 3 条「词库术语被听错时 name 用词库写法」不再字面冲突
+  assert.ok(
+    SUGGEST_SYSTEM_PROMPT.includes("只有第 3 条（术语库里的词被听错）是例外"),
+    "第 1 条明写例外指向第 3 条，模型不会把词库术语的错写候选按第 1 条过滤掉",
+  );
+  assert.ok(SUGGEST_SYSTEM_PROMPT.includes("术语库里没有的词，heard 一律给空数组"), "非词库候选 heard 给空数组");
+  assert.ok(SUGGEST_SYSTEM_PROMPT.includes("可以不是这段文本里的词"), "第 3 条说明词库写法可以不在文本里");
+  // 示例：一条普通新词 heard 为空数组，一条词库术语带错写，并注明 heard 何时才填
+  assert.ok(SUGGEST_SYSTEM_PROMPT.includes('{"name":"星轨计划","note":"项目代号","heard":[]}'), "普通新词示例 heard 为空数组");
+  assert.ok(SUGGEST_SYSTEM_PROMPT.includes('{"name":"核信接口","note":"内部接口名","heard":["和信接口"]}'), "词库术语错写示例");
+  assert.ok(
+    SUGGEST_SYSTEM_PROMPT.includes("其余候选（术语库里没有的词）的 heard 都给 []"),
+    "示例旁注明 heard 只在词库术语被听错时填",
+  );
+});
+
 test("buildSuggestUserContent：没有现有术语时只发转写文本", () => {
   const content = buildSuggestUserContent("随便一段话", []);
   assert.equal(content, "语音转写文本：\n随便一段话");
@@ -127,6 +144,16 @@ test("extractJsonArray：纯 JSON、代码块包裹、前后多余文字都能�
   assert.deepEqual(extractJsonArray("[{bad json}]"), { ok: false, reason: "bad_json" });
   assert.deepEqual(extractJsonArray('{"name":"没有数组"}'), { ok: false, reason: "bad_json" });
   assert.deepEqual(extractJsonArray("]先出现右括号["), { ok: false, reason: "bad_json" });
+});
+
+test("validateSuggestItems：text 必填，漏传或不是字符串直接抛 TypeError（Minor 1）", () => {
+  const run = validateSuggestItems as unknown as (raw: unknown[], options?: unknown) => unknown;
+  assert.throws(() => run([{ name: "核信接口", heard: [] }]), /需要 text/);
+  assert.throws(() => run([{ name: "核信接口", heard: [] }], {}), /需要 text/);
+  assert.throws(() => run([{ name: "核信接口", heard: [] }], { text: null }), /需要 text/);
+  assert.throws(() => run([{ name: "核信接口", heard: [] }], { text: 42 }), /需要 text/);
+  // 传空串不是漏传：不抛错，只是「文本为空」——非词库术语的候选按文本校验被丢弃
+  assert.deepEqual(validateSuggestItems([{ name: "核信接口", heard: [] }], { text: "" }), []);
 });
 
 test("validateSuggestItems：name 不合格、heard 项不合格、非对象项都丢弃，note 截断到 60 字符", () => {

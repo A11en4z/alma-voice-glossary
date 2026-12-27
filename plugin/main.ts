@@ -804,15 +804,18 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
     const loaded = loadCandidates(candidatesFile, now());
     // 面板只下发达标候选（出现 >= CANDIDATE_MIN_COUNT 次或带错写）；没到门槛的留在文件里累加次数。
     const selected = selectPanelCandidates(loaded.entries, CANDIDATE_MIN_COUNT);
+    // entries 按 CANDIDATES_MAX 封顶；shown 跟着封顶后的条数走，免得外部编辑器把候选文件写超量时
+    // 面板写「共 300 条达标」却只渲染 200 条。
+    const shownEntries = selected.entries.slice(0, CANDIDATES_MAX);
     return {
       total: loaded.entries.length,
-      shown: selected.shown,
+      shown: shownEntries.length,
       pending: selected.pending,
       minCount: CANDIDATE_MIN_COUNT,
       corrupt: loaded.corrupt,
       // 损坏原因给面板横幅用；没损坏时为 null。
       reason: loaded.reason,
-      entries: selected.entries.slice(0, CANDIDATES_MAX).map((candidate) => ({
+      entries: shownEntries.map((candidate) => ({
         name: candidate.name,
         note: candidate.note,
         heard: candidate.heard,

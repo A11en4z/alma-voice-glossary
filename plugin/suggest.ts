@@ -26,13 +26,14 @@ export const SUGGEST_SYSTEM_PROMPT = [
   "不要提：常见词、通用技术词、界面常用名词（按钮、页面、列表、看板、图表、清单、弹窗、抽屉、术语库、候选词条、录音、转写这一类）、日常动词与形容词；这段文本里已经写对、不靠术语库也能识别对的词也不要提。",
   "拿不准就不提，宁可一条都不给。",
   "要求：",
-  "1. name 用这段文本里实际出现的写法，必须是这段文本里有的词。",
-  "2. heard 只放这段文本里实际出现、读音或字形与 name 相近的错写；没有就给空数组，不要编造，不要放整句，也不要放包含 name 本身的片段。",
-  "3. 已经在术语库里的词不要重复提，除非这段文本里出现了它的错写：这时 name 用术语库里的写法，heard 填这段文本里的错写。",
+  "1. name 用这段文本里实际出现的写法，必须是这段文本里有的词；只有第 3 条（术语库里的词被听错）是例外，那时 name 用术语库里的写法。",
+  "2. heard 只放这段文本里实际出现、读音或字形与 name 相近的错写；没有就给空数组 []，不要编造，不要放整句，也不要放包含 name 本身的片段。术语库里没有的词，heard 一律给空数组 []。",
+  "3. 已经在术语库里的词不要重复提，除非这段文本里出现了它的错写：这时 name 用术语库里的写法（可以不是这段文本里的词），heard 填这段文本里的错写。",
   "4. note 用几个词说明它是谁或是什么。",
-  "5. 最多 5 条，宁缺毋滥；没有合适的就输出空数组。",
-  "6. 只输出一个 JSON 数组，不要解释、不要代码块、不要改写整句。每项形如：",
-  '   {"name":"核信接口","note":"内部接口名","heard":["和信接口"]}',
+  "5. 最多 5 条，宁缺毋滥；没有合适的就输出空数组 []。",
+  "6. 只输出一个 JSON 数组，不要解释、不要代码块、不要改写整句。示例：",
+  '   [{"name":"星轨计划","note":"项目代号","heard":[]},{"name":"核信接口","note":"内部接口名","heard":["和信接口"]}]',
+  "   第二条的 heard 只有在术语库里已经有「核信接口」、且这段文本里出现了它的错写「和信接口」时才这样填；其余候选（术语库里没有的词）的 heard 都给 []。",
 ].join("\n");
 
 /** 转写文本截断到 SUGGEST_TEXT_MAX_CHARS。 */
@@ -106,10 +107,11 @@ export function extractJsonArray(raw: string): { ok: true; items: unknown[] } | 
 
 export type SuggestValidateOptions = {
   /**
-   * 发给模型的同一段截断文本（`clampSuggestText` 之后）。`name` 必须在这段文本里出现（词库术语的错写例外），
-   * 候选的 `heard` 每一项也必须在这段文本里出现；空串时非词库术语的候选一律被丢弃。
+   * 必填：发给模型的同一段截断文本（`clampSuggestText` 之后）。`name` 必须在这段文本里出现（词库术语的错写例外），
+   * 候选的 `heard` 每一项也必须在这段文本里出现。漏传（`undefined`）直接抛 TypeError，
+   * 免得「没传 text」被当成「模型什么都没提」静默吞掉；传空串才是「文本为空」，此时非词库术语的候选一律被丢弃。
    */
-  text?: string;
+  text: string;
   /** 现有词条（用于「已在词库不重复提」的判断）。 */
   existing?: Array<{ term: string; heard?: string[] }>;
   /** 已忽略名单。 */
@@ -147,12 +149,16 @@ function sanitizeHeardStrict(raw: unknown, name: string): { ok: true; value: str
  * 同一批里两个不同候选共享同一个写法时，先出现的那个声明它，后面的丢掉这一项——
  * 否则两个都进候选，到「加入所选」时才会被跨词条冲突整批拒掉。
  */
-export function validateSuggestItems(raw: unknown[], options: SuggestValidateOptions = {}): SuggestItem[] {
+export function validateSuggestItems(raw: unknown[], options: SuggestValidateOptions): SuggestItem[] {
+  // text 必填：漏传是调用方的 bug，不能表现成「模型什么都没提」（非词库候选会被整批丢弃）。
+  if (options === null || typeof options !== "object" || typeof options.text !== "string") {
+    throw new TypeError("validateSuggestItems 需要 text（发给模型的同一段转写文本）");
+  }
   const max = options.max ?? SUGGEST_MAX_PER_RUN;
   const dismissed = options.dismissed ?? [];
   const dismissedKeys = new Set(dismissed.map((item) => termKey(item)));
   // 与发给模型的文本同一口径（同样截断到 SUGGEST_TEXT_MAX_CHARS）。
-  const foldedText = asciiLower(clampSuggestText(options.text ?? ""));
+  const foldedText = asciiLower(clampSuggestText(options.text));
   const appearsInText = (value: string): boolean => {
     const folded = asciiLower(value);
     return folded !== "" && foldedText.includes(folded);
