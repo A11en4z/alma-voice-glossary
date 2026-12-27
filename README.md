@@ -13,7 +13,7 @@ Alma 的语音输入走百炼 dashscope 通道时只传了 `language`，不传�
 
 ## 当前阶段
 
-需求、技术设计与三条实测已完成，实现指令（`AGENTS.md` 与 `agent_docs/`）已按定稿填实。下一步进入实现：在 `~/.config/alma/plugins/voice-glossary/` 写插件源码，再按验收标准验收。
+实现完成（119 项单测）、独立审查两轮通过、运行时验收：AC1/AC3/AC5/AC6/AC8/AC11 通过，AC2/AC9/AC10 部分通过，AC4/AC7 未验证（需重启 Alma 带 `ALMA_VOICE_GLOSSARY_UPSTREAM` 或重启时序）；插件已安装、`featureEnabled=false`。
 
 ## 文档
 
@@ -28,6 +28,10 @@ Alma 的语音输入走百炼 dashscope 通道时只传了 `language`，不传�
 | [docs/spike2-client-timing.md](docs/spike2-client-timing.md) | 实测 2：客户端请求形态与服务端超时 |
 | [docs/spike3-upstream-cost.md](docs/spike3-upstream-cost.md) | 实测 3：上游响应结构、热词规模与成本 |
 | [AGENTS.md](AGENTS.md) | 实现约束、命令与安全边界；细节在 [agent_docs/](agent_docs/) |
+| [docs/review-implementation-AlmaVoiceGlossary.md](docs/review-implementation-AlmaVoiceGlossary.md) | 实现独立审查与复审报告：缺陷、修复方案与回归测试 |
+| [docs/acceptance-AlmaVoiceGlossary.md](docs/acceptance-AlmaVoiceGlossary.md) | 运行时验收报告：验收标准逐条结论、证据与未验证项 |
+| [plugin/](plugin/) | 插件源码（9 个文件） |
+| [tests/](tests/) | 单测（`node --test tests/`，119 项） |
 
 ## 环境
 

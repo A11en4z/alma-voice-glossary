@@ -4,9 +4,9 @@ Update this after major decisions, completed phases, or bugs that future agents 
 
 ## Current State
 
-- Current task: Alma 语音术语库插件。需求、技术设计、三条实测与实现都已完成；`plugin/`（9 个文件）、`scripts/install.mjs`、`tests/`（7 个测试文件）已落库，单测 `node --test tests/` 119 项全绿。
-- Current phase: 独立审查 round 2「需再改（只剩 1 项 N1）」的修复已完成（N1 首次启用覆盖好快照、N2 端口占用回滚失败文案、N3 同名违规条目提示、N4 未用常量），复审方认为无需再做一轮完整复审，可直接进入验收。
-- Next step: 进入验收（AC 1～11）。本机结束状态是插件已安装（`~/.config/alma/plugins/voice-glossary/`，Alma 里 enabled）但 `featureEnabled=false`、`whisper.provider=dashscope`、`openai-compatible=null`、23901 不监听。AC1 的停用后基线复测、AC2/3/4/6/8/9/10/11 与桌面端面板人工核对仍待验收。
+- Current task: Alma 语音术语库插件。实现、独立审查两轮与运行时验收都已完成；`plugin/`（9 个文件）、`scripts/install.mjs`、`tests/`（7 个测试文件）已落库，单测 `node --test tests/` 119 项全绿。插件已安装（`~/.config/alma/plugins/voice-glossary/`，Alma 里 enabled）、`featureEnabled=false`。
+- Current phase: 实现完成（119 项单测）、独立审查两轮通过、运行时验收：AC1/AC3/AC5/AC6/AC8/AC11 通过，AC2/AC9/AC10 部分通过，AC4/AC7 未验证（需重启 Alma 带 `ALMA_VOICE_GLOSSARY_UPSTREAM` 或重启时序）。验收报告是 `docs/acceptance-AlmaVoiceGlossary.md`。
+- Next step: 桌面端人工验证项 AC4/AC7/AC9/AC10 的桩部分与 AC2 的 T2 资产、桌面 UI 人工核对。
 - Blocked by: 无。桌面客户端 5 项与上游 2 项待实测。
 
 ## Decisions
@@ -55,5 +55,5 @@ Update this after major decisions, completed phases, or bugs that future agents 
 - [x] 实现落地与冒烟：`plugin/` 9 个文件、`scripts/install.mjs`、`tests/` 6 个测试文件共 77 项；本机跑通安装 → refresh → 启用 → T1 真实转写一次（5/5 命中，`qwen-audio-3.1-asr-flash`，`tier=enhanced`，`audioMs=9075`）→ 停用恢复
 - [x] 独立审查（`docs/review-implementation-AlmaVoiceGlossary.md`）判「不通过」后的修复：B1 信号量生命周期、B2 快照跨 dispose 保留与 activate 补抓、M1 dispose 预算、M2 写盘保留外部违规词条、M3 `main.ts` 编排层单测、M4 重新对齐失败语义、M5 流水线测试缺口，以及 Minor（`extractText` 分段 trim、降级日志 hotwords 记 0、空 env 警告、`install.mjs` 清理旧文件、未用常量、损坏备份有界、原子写失败清理临时文件、导入 `[` 前缀回落、启用互斥锁）；`node --test tests/` 115 项全绿
 - [x] 复审 round 2 遗留项修复：N1 首次启用分支保留已有快照（不把指向本插件的脏值写成原值）、N2 `kept-stopped` 通知文案、N3 面板删除时如实提示同名违规条目仍留盘、N4 删掉未用的 `STATUS_TEXT_PORT_BUSY`；`node --test tests/` 119 项全绿（新增 4 项回归）
-- [ ] 复审（审查方复核 B1/B2/M1～M5 的修复与回归测试）
-- [ ] 验收标准 1～11（实现已落地；本机已冒烟 AC1 的单次增强转写与 AC5、AC7 的 settings/healthz 部分，AC1 的停用后复测、AC2/3/4/6/8/9/10/11 与面板人工核对待独立审查与验收）
+- [x] 独立审查两轮通过（`docs/review-implementation-AlmaVoiceGlossary.md`）：生命周期、设置快照、写盘合并与测试缺口的缺陷全部修复并有回归测试，`node --test tests/` 119 项全绿
+- [x] 运行时验收（`docs/acceptance-AlmaVoiceGlossary.md`）：AC1/AC3/AC5/AC6/AC8/AC11 通过，AC2/AC9/AC10 部分通过，AC4/AC7 未验证（需重启 Alma 带 `ALMA_VOICE_GLOSSARY_UPSTREAM` 或重启时序）；插件已安装、`featureEnabled=false`

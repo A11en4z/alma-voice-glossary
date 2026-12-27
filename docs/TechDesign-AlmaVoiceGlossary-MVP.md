@@ -143,7 +143,7 @@ Alma 的 `qUa` 收到 400 时会把音频上传到 OSS 再用 URL 重试一次�
 
 超时用 `AbortSignal.timeout` 控制单次上游请求，用整请求的截止时间控制总预算，数字见「超时预算」。实测 2 确认 Alma 服务端对 `openai-compatible` 请求套了响应头超时（`network.timeout`，默认 30000 毫秒）并重试 3 次（`network.retryAttempts`，间隔 250、500、1000 毫秒），全部挂起时约 121.8 秒后返回 502，401 与 403 不重试。由此有三条实现约束：本地服务必须在 30 秒内写出响应头，否则 Alma 断开重发会让上游调用重复、成本翻倍；本地服务要监听响应连接的 `close`，连接断开时立刻中止在途上游请求；总预算必须小于单次响应头超时，而不是小于未知的客户端超时。桌面客户端自己的转写超时仍未量到。
 
-`server.keepAliveTimeout` 设 5000 毫秒，`headersTimeout` 设 10000 毫秒。关闭顺序固定：`server.close()` 停止接收新连接，`closeIdleConnections()` 放掉空闲连接，等待在途请求最多 2000 毫秒，最后 `closeAllConnections()`。这个顺序让在途请求有机会写完响应。实测 1 确认它成立：四个场景的 `dispose` 耗时分别是无连接 2 毫秒、空闲 keep-alive 2 毫秒、在途 1500 毫秒请求 1214 毫秒（响应完整写回 200）、在途 3000 毫秒请求 2009 毫秒（等满 2000 毫秒后强制断开，客户端收到 ECONNRESET）。端口释放分两层：`server.close()` 一调用，新连接约 30 毫秒后就被拒绝，与在途连接无关；在途连接继续写响应，直到写完或被 `closeAllConnections()` 强制断开。`closeIdleConnections()` 在 Node 24 上冗余但无害，`closeAllConnections()` 必须留在 2000 毫秒等待之后，提前调用会立刻打断在途请求。对照实验里只调 `server.close()` 时，在途连接让 `close` 回调一直不触发，`dispose` 时长没有上界，所以这个顺序不改。
+`server.keepAliveTimeout` 设 5000 毫秒，`headersTimeout` 设 10000 毫秒。关闭顺序固定：`server.close()` 停止接收新连接，`closeIdleConnections()` 放掉空闲连接，等待在途请求最多 2000 毫秒（调用方给了更小的预算时按预算收紧），最后 `closeAllConnections()`。这个顺序让在途请求有机会写完响应。实测 1 确认它成立：四个场景的 `dispose` 耗时分别是无连接 2 毫秒、空闲 keep-alive 2 毫秒、在途 1500 毫秒请求 1214 毫秒（响应完整写回 200）、在途 3000 毫秒请求 2009 毫秒（等满 2000 毫秒后强制断开，客户端收到 ECONNRESET）。端口释放分两层：`server.close()` 一调用，新连接约 30 毫秒后就被拒绝，与在途连接无关；在途连接继续写响应，直到写完或被 `closeAllConnections()` 强制断开。`closeIdleConnections()` 在 Node 24 上冗余但无害，`closeAllConnections()` 必须留在 2000 毫秒等待之后，提前调用会立刻打断在途请求。对照实验里只调 `server.close()` 时，在途连接让 `close` 回调一直不触发，`dispose` 时长没有上界，所以这个顺序不改。
 
 ## 上游契约
 
@@ -289,7 +289,7 @@ PRD 的 MVP 范围第 6 条与本节规则一致：降级成功只显示 `直连
 
 写盘走「读最新 → 校验合并 → 写临时文件 → 原子改名」。临时文件名是 `glossary.json.tmp-<pid>-<随机串>`，写完 `fsync` 再 `fs.renameSync` 覆盖，Node 在 Windows 上用 `MOVEFILE_REPLACE_EXISTING` 语义。进程内所有写操作串行在一个 Promise 队列里，面板改动与导入共用。
 
-外部编辑与面板写入的并发靠两处保证。写入前重新读盘并比较 `(mtimeMs, size)`，与上次读到的不同就以磁盘最新内容为基重新合并。合并只套用本次操作（新增、删除、改权重、改开关），其余词条保留外部改动。
+外部编辑与面板写入的并发靠两处保证。每次写盘前都重新读盘，把磁盘上的原始数组按读盘口径分成三类槽位（合法词条、解析不了或违规的原始条目、与前面合法词条重名的原始条目），再把本次操作的结果按术语套回这些槽位：文件顺序不变，合法词条上的未知字段保留，外部编辑器写入的违规条目原样保留不删，重名条目跟着它对应的术语一起留或删，新增词条追加在末尾。本次操作没改动任何词条时不写盘。删除合法词条时如果文件里还留着同名的违规条目，面板反馈会如实写「另有 N 条同名条目因违规被读盘跳过，原样留在文件里」。
 
 术语库损坏（JSON 解析失败、结构不符、`version` 不为 1）时，插件把原文件复制成 `glossary.corrupt-<YYYYMMDDTHHMMSSZ>.json`，同一份内容只备份一次（按 `mtimeMs` 与 `size` 记在进程内）。损坏期间本次请求不带 `vocabulary`，状态栏显示 `错误：术语库文件损坏`，面板拒绝写盘直到文件修复。
 
@@ -305,21 +305,21 @@ PRD 的 MVP 范围第 6 条与本节规则一致：降级成功只显示 `直连
 
 启用命令按固定顺序执行，任何一步失败都回滚到原设置。
 
-1. 读插件私有设置里的 `featureEnabled`、快照与本地 token。`featureEnabled` 已为 true 时走重新对齐分支，不重存快照。
+1. 读插件私有设置里的 `featureEnabled`、快照与本地 token。`featureEnabled` 已为 true 时走重新对齐分支：不重存快照，快照缺失时按当前全局设置补抓一次，已有快照不覆盖；当前全局设置已经指向本插件时只记一条 warn，不把插件自己写的值存成快照。
 2. 读密钥：环境变量 `DASHSCOPE_API_KEY` 优先，其次 `GET /api/settings` 里的 `speechProviders.dashscope.apiKey`。两处都没有时拒绝启用，状态栏显示 `错误：未配置百炼密钥`。
 3. 生成或复用本地 token（`crypto.randomBytes(32).toString("hex")`）。
-4. 绑定 `127.0.0.1:23901`。`EADDRINUSE` 时失败并通知端口冲突，全局设置保持不变。
-5. 上游连通校验：用内置的一段 1 秒、16 kHz、单声道静音 WAV 调主链路一次。判据只看连通与鉴权，不看文本：`2xx` 通过；`401` 与 `403` 判为密钥无效；网络错误、超时、`5xx` 判为上游不可用；其他 `4xx` 视为连通通过。
-6. 保存快照（仅当 `featureEnabled` 由 false 变 true）：`GET /api/settings` 取 `whisper` 子树与 `speechProviders['openai-compatible']` 原对象，写进插件私有设置。
+4. 绑定 `127.0.0.1:23901`。`EADDRINUSE` 时失败并通知端口冲突：首次启用时全局设置保持不变，原本就启用着时按回滚动作处理。
+5. 上游连通校验：用内置的一段 1 秒、16 kHz、单声道静音 WAV 调主链路一次。判据只看连通与鉴权，不看文本：`2xx` 通过；`401` 与 `403` 判为密钥无效；网络错误、超时、`5xx` 判为上游不可用；其他 `4xx` 视为连通通过。上游对这段静音 WAV 返回 400 `ASR_RESPONSE_HAVE_NO_WORDS`，按「其他 `4xx` 视为连通通过」判为通过，启用成功，元数据日志的 `enableCheck` 行照实记 `errorCode: 400`。
+6. 保存快照（仅当 `featureEnabled` 由 false 变 true，且当前全局设置尚未指向本插件）：`GET /api/settings` 取 `whisper` 子树与 `speechProviders['openai-compatible']` 原对象，写进插件私有设置。全局设置仍指向本插件说明上一次停用或激活的恢复没有成功，读到的是插件自己写的值：已有快照时保留旧快照并记一条 warn，没有快照时同样不抓这份值。
 7. `PUT /api/settings` 写 `whisper.provider = "openai-compatible"`、`speechProviders['openai-compatible'].baseUrl = "http://127.0.0.1:23901"`、`.apiKey` 写本地 token。插件不改 `whisper.sttModel`，快照与恢复都不碰它；实测 2 确认用户在设置界面填了 `sttModel` 时 Alma 会原样透传，本地服务不解释它。
 8. 回读 `GET /api/settings` 确认三项写入生效，不一致按失败处理。
 9. 写 `featureEnabled = true`，状态栏显示 `术语库增强`，通知成功。
 
-回滚动作是固定的一套：已写设置就先 `PUT` 恢复快照，已绑端口就释放端口，`featureEnabled` 保持 false，状态栏显示 `错误：<原因>`，通知给出原因。快照只在 `featureEnabled` 由 false 变 true 时保存，重复启用不会把插件自己写的值存成快照。
+回滚优先 `PUT` 恢复快照，状态栏一律显示 `错误：<原因>`，通知文案随结局分四种。恢复成功时释放端口、写 `featureEnabled = false`，通知写「已把 Alma 语音设置恢复为启用前的原值」。原本就启用着、恢复又失败时不关本地服务，`featureEnabled` 保持原值，通知写「本地服务继续运行，全局设置仍指向本插件，语音转写可能失败；可执行停用命令恢复原设置，或在 Alma 语音设置里把识别通道切回 dashscope」。端口被占用导致本地服务根本没起来、恢复又失败时，通知写「本地服务未在监听，语音转写会失败；若全局设置仍指向本插件，可执行停用命令恢复原设置，或在 Alma 语音设置里把识别通道切回 dashscope」。首次启用时恢复失败只关本地服务、写 `featureEnabled = false`，通知写「语音识别保持原通道」。快照只在 `featureEnabled` 由 false 变 true、且当前全局设置尚未指向本插件时保存，重复启用不会把插件自己写的值存成快照。
 
 ### 停用
 
-停用命令先读当前全局设置。`whisper.provider` 仍指向本插件端口时 `PUT` 恢复快照：`whisper` 子树整体写回，`baseUrl` 与 `apiKey` 恢复为启用前的值，原对象不存在时写 `null`。用户启用后手动改成别的通道时插件不覆盖用户的选择，只关本地服务。之后释放端口、写 `featureEnabled = false`、清空快照，状态栏显示 `未启用` 并通知。实测 2 确认 `PUT /api/settings` 的深合并只能覆盖键、不能删除键：停用后 `speechProviders` 里会留下一个 `openai-compatible: null`，读配置时 `null` 等同未配置，功能上等于没启用，验收标准 5 的「原对象不存在时为 `null`」与此一致。
+停用命令先读当前全局设置。`whisper.provider` 仍指向本插件端口时 `PUT` 恢复快照：`whisper` 子树整体写回，`baseUrl` 与 `apiKey` 恢复为启用前的值，原对象不存在时写 `null`。用户启用后手动改成别的通道时插件不覆盖用户的选择，只关本地服务。之后释放端口、写 `featureEnabled = false`、清空快照，状态栏显示 `未启用` 并通知。快照只在全局设置已经恢复、或本来就没指向本插件时清空；恢复失败时保留快照，下次停用或激活还能再试。快照缺失而全局设置仍指向本插件时，停用命令无从恢复原值，只能如实告警「缺少设置快照」并提示在 Alma 语音设置里把识别通道切回 dashscope。实测 2 确认 `PUT /api/settings` 的深合并只能覆盖键、不能删除键：停用后 `speechProviders` 里会留下一个 `openai-compatible: null`，读配置时 `null` 等同未配置，功能上等于没启用，验收标准 5 的「原对象不存在时为 `null`」与此一致。
 
 ### activate
 
@@ -328,21 +328,20 @@ PRD 的 MVP 范围第 6 条与本节规则一致：降级成功只显示 `直连
 1. 读插件私有设置。
 2. `GET /api/settings`。读不到时不监听端口，状态栏显示 `错误：读不到 Alma 设置`。
 3. 判定脏指向：`whisper.provider` 是 `openai-compatible` 且 `baseUrl` 指向本插件端口。
-4. `featureEnabled` 为 true 时先绑定端口，失败且存在脏指向时恢复快照、把 `featureEnabled` 置 false、状态栏显示 `错误：端口 23901 被占用`；随后自检 `GET /healthz`（不调上游，启动不花钱）；再 `PUT` 对齐 `whisper.provider` 与 `baseUrl`、`apiKey`，本地 token 缺失时重新生成；最后状态栏显示 `术语库增强`。
+4. `featureEnabled` 为 true 时先绑定端口，失败且存在脏指向时恢复快照、把 `featureEnabled` 置 false、状态栏显示 `错误：端口 23901 被占用`；端口被占用但全局设置本来就没指向本插件时只把状态栏点亮为 `错误：端口 23901 被占用`，不改 `featureEnabled`。随后自检 `GET /healthz`（不调上游，启动不花钱）；再按启用第 1 步的同一口径补抓缺失的快照，`PUT` 对齐 `whisper.provider` 与 `baseUrl`、`apiKey`，本地 token 缺失时重新生成；最后状态栏显示 `术语库增强`。
 5. `featureEnabled` 为 false 时不监听端口，存在脏指向就立即 `PUT` 恢复快照，状态栏显示 `未启用`。
 6. 注册面板、命令与状态栏。
 
 ### dispose
 
-`dispose` 在 4000 毫秒内完成，小于 Alma 的 5000 毫秒等待上限，顺序是先恢复设置再关端口。
+`dispose` 在 `DISPOSE_BUDGET_MS`（4000 毫秒）内完成，小于 Alma 的 5000 毫秒等待上限，顺序是先恢复设置再关端口。读设置、恢复写入与关端口共用这份总预算：读设置与恢复写入各按 `min(1500, 剩余预算)` 收紧超时，剩余预算整体交给 `server.stop({ budgetMs })`，在途等待与 `closeAllConnections()` 都从这份预算里出。
 
 1. 标记正在停用，在途请求继续写完响应，不再接受新连接。
-2. 当前全局设置仍指向本插件写入的值时 `PUT` 恢复快照，超时 1500 毫秒，失败记日志后继续。
-3. `server.close()` 停止接收，`closeIdleConnections()` 放掉空闲连接。
-4. 等在途请求最多 2000 毫秒，超时 `closeAllConnections()`。
-5. 释放面板、命令与状态栏。
+2. 读当前全局设置，仍指向本插件写入的值时（读不到时按仍指向处理）`PUT` 恢复快照，两步超时各按 `min(1500, 剩余预算)` 收紧，失败记日志后继续。
+3. `server.stop({ budgetMs: 剩余预算 })`：`server.close()` 停止接收，`closeIdleConnections()` 放掉空闲连接，等在途请求写完响应，在途等待与 `closeAllConnections()` 共用这份预算。
+4. 释放面板、命令与状态栏。
 
-先恢复设置再关端口，是因为恢复设置才是让语音重新可用的关键路径；反过来会在恢复完成前把请求打到已关闭的端口上。实测 1 支持这个顺序：停用瞬间在途超过 2000 毫秒的转写会被强制断开（客户端收到 ECONNRESET），实测 2 确认 Alma 会重试 3 次，先恢复设置正好让重试打到恢复后的通道。`dispose` 的耗时上界是「在途等待 2000 毫秒加关闭开销」，实测最大 2009 毫秒，`DISPOSE_BUDGET_MS` 扣掉恢复设置的 1500 毫秒后仍有约 500 毫秒余量。`dispose` 不改 `featureEnabled`：插件刷新路径下 `activate` 会重新对齐，用户停用插件路径下设置被恢复成快照。
+先恢复设置再关端口，是因为恢复设置才是让语音重新可用的关键路径；反过来会在恢复完成前把请求打到已关闭的端口上。实测 1 支持这个顺序：停用瞬间在途超过 2000 毫秒的转写会被强制断开（客户端收到 ECONNRESET），实测 2 确认 Alma 会重试 3 次，先恢复设置正好让重试打到恢复后的通道。`dispose` 的耗时上界就是 `DISPOSE_BUDGET_MS`：读设置与恢复写入各最多 1500 毫秒，剩余预算整体交给关端口，在途等待超过 2000 毫秒的部分由 `closeAllConnections()` 强制断开。`dispose` 不改 `featureEnabled`，也不清空快照：插件刷新路径下 `activate` 会重新对齐，用户停用插件路径下设置被恢复成快照，快照要留给之后的停用命令用。
 
 ### 启动竞态
 
@@ -400,8 +399,8 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 | `audioMs` | 音频时长，来自 WAV 头；解析失败为 `null` |
 | `model` | 实际使用的模型 |
 | `tier` | `enhanced`、`fallback` 或 `none` |
-| `hotwords` | 本次注入的热词数量 |
-| `superHotwords` | 其中权重 50 的数量 |
+| `hotwords` | 这次成功响应对应的请求实际带的热词数量：`tier=enhanced` 记真实注入数，`tier=fallback` 记 0；失败日志（`tier=none`）记主链路尝试注入的数量 |
+| `superHotwords` | `hotwords` 里权重 50 的数量，口径同上 |
 | `localMs` | 本地总耗时 |
 | `upstreamMs` | 上游耗时，含降级则累加 |
 | `inputTokens`、`outputTokens` | 上游返回 `usage` 时记录，否则为 `null` |
@@ -414,7 +413,7 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 
 ### 仅测试用的上游地址覆盖
 
-环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM` 存在时，主链路与降级链路都改用它作为端点；未设置时固定用百炼北京端点。这个接缝只读环境变量，不进清单配置、不进插件设置、不进面板，生产路径没有界面能改它。值必须匹配 `^http://(127\.0\.0\.1|localhost):\d+$`，只允许回环桩；不匹配时忽略该变量并 `logger.warn`。Alma 自己就用 `ALMA_TEST_PLUGIN_REGISTRY_URL` 做同类的事。
+环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM` 存在时，主链路与降级链路都改用它作为端点；未设置时固定用百炼北京端点。这个接缝只读环境变量，不进清单配置、不进插件设置、不进面板，生产路径没有界面能改它。值必须匹配 `^http://(127\.0\.0\.1|localhost):\d+$`，只允许回环桩的裸 origin，不能带路径；不匹配时忽略该变量并 `logger.warn`，此时插件照常打真实百炼端点。该变量只读 Alma 进程的环境，必须在 Alma 启动前设好。Alma 自己就用 `ALMA_TEST_PLUGIN_REGISTRY_URL` 做同类的事。
 
 覆盖生效时状态栏 tooltip 追加「（测试上游）」，日志的 `upstream` 记 `stub`，四态文本不变。
 
@@ -529,7 +528,7 @@ WAV 只解析头、不重采样。解析头是为了拿到采样率与音频时�
 - Decisions: 插件内本地转写服务；主链路 `qwen-audio-3.1-asr-flash` 加即时热词；降级 `qwen3-asr-flash` 直连一次；端口固定 23901；WAV 只解析头不重采样；每次请求同步读盘；未启用时不监听端口；测试用上游覆盖只认环境变量；状态栏四态固定文本
 - Source files: `docs/PRD-AlmaVoiceGlossary-MVP.md`；`docs/research-AlmaVoiceGlossary.md`；`docs/spike1-bun-plugin.md`；`docs/spike2-client-timing.md`；`docs/spike3-upstream-cost.md`；`D:\Alma\alma-server\lib\server.mjs`；`D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`
 - Open questions: 桌面客户端 5 项（生效延迟、是否强制 `apiKey` 非空、转写超时、真实录音格式、正常退出是否调 `dispose`）加上游 base64 体积上限与 token 封顶机制，见「待实测确认的假设」
-- Next stage: `vibe-agents` 已完成，`AGENTS.md` 与 `agent_docs/` 已按定稿填实；下一步进入 `vibe-build` 实现插件源码，桌面客户端 5 项可与实现并行验证
+- Next stage: 实现与验收已完成（见 `docs/acceptance-AlmaVoiceGlossary.md`）；剩余为需重启 Alma 的桩验证与桌面端人工项
 
 ---
 
