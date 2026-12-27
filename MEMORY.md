@@ -4,9 +4,9 @@ Update this after major decisions, completed phases, or bugs that future agents 
 
 ## Current State
 
-- Current task: Alma 语音术语库插件。实现、独立审查两轮与运行时验收都已完成；`plugin/`（9 个文件）、`scripts/install.mjs`、`tests/`（7 个测试文件）已落库，单测 `node --test tests/` 119 项全绿。插件已安装（`~/.config/alma/plugins/voice-glossary/`，Alma 里 enabled）、`featureEnabled=false`。
-- Current phase: 实现完成（119 项单测）、独立审查两轮通过、运行时验收：AC1/AC3/AC5/AC6/AC8/AC11 通过，AC2/AC9/AC10 部分通过，AC4/AC7 未验证（需重启 Alma 带 `ALMA_VOICE_GLOSSARY_UPSTREAM` 或重启时序）。验收报告是 `docs/acceptance-AlmaVoiceGlossary.md`。
-- Next step: 桌面端人工验证项 AC4/AC7/AC9/AC10 的桩部分与 AC2 的 T2 资产、桌面 UI 人工核对。
+- Current task: Alma 语音术语库插件。实现、独立审查两轮与运行时验收都已完成；`plugin/`（9 个文件）、`scripts/install.mjs`、`tests/`（7 个测试文件）已落库，单测 `node --test tests/` 125 项全绿（含启动期 API 就绪竞态的 6 项回归）。插件已安装（`~/.config/alma/plugins/voice-glossary/`，Alma 里 enabled）、`featureEnabled=false`。
+- Current phase: 实现完成（125 项单测）、独立审查两轮通过、运行时验收：AC1/AC3/AC5/AC6/AC8/AC11 通过，AC2/AC9/AC10 部分通过，AC4/AC7 未验证（需重启 Alma 带 `ALMA_VOICE_GLOSSARY_UPSTREAM` 或重启时序）；AC7 的启动竞态已按用户重启 Alma 的现象修掉（见 Decisions 的 2026-12-27 启动重试条），但仍未在重启环境里复验。验收报告是 `docs/acceptance-AlmaVoiceGlossary.md`。
+- Next step: 桌面端人工验证项 AC4/AC7/AC9/AC10 的桩部分与 AC2 的 T2 资产、桌面 UI 人工核对；AC7 需重启 Alma（带 `featureEnabled=true`）复验。
 - Blocked by: 无。桌面客户端 5 项与上游 2 项待实测。
 
 ## Decisions
@@ -30,6 +30,7 @@ Update this after major decisions, completed phases, or bugs that future agents 
 - 2026-12-27 （复审 round 2 修复 N1）首次启用分支（`featureEnabled=false`）保存快照前也要看当前全局设置：仍指向本插件说明上一次停用/激活的恢复没成功，已有快照时**保留旧快照**、只记 warn，没有快照时走 `ensureSnapshot`（同样不抓脏值），只有设置不指向本插件时才新建快照——与重新对齐分支同口径，否则「停用恢复失败 → 再启用」会把唯一的好快照换成脏快照。
 - 2026-12-27 （复审 round 2 修复 N2）`EnableOutcome` 增第四档 `kept-stopped`：端口占用且原本启用、回滚又恢复不了时本地服务根本没起来，通知写「本地服务未在监听」而不是「本地服务继续运行」。
 - 2026-12-27 （复审 round 2 处理 N3）同名违规条目按「不删别人写的东西」原样留盘；面板删除合法词条后用 `countInvalidSameTerm` 数出仍留在文件里的同名违规条目，反馈里如实写「另有 N 条同名条目因违规被读盘跳过，原样留在文件里」。
+- 2026-12-27 （启动竞态修复）Alma 重启时先把插件激活链跑起来、后才让 HTTP API 监听（`server.mjs` 里 `activateEnabledPlugins()` 是后台链，与 API `listen` 并发，激活链串行 await 每个插件），所以 `activate` 里第一次 `GET /api/settings` 会命中 ECONNREFUSED，插件此前会永久停在「错误：读不到 Alma 设置」、`featureEnabled=true` 时也不监听端口。现在 `activate` 读设置有界重试（`STARTUP_SETTINGS_WAIT_MS=3000`、间隔 200ms、单次超时 ≤1000ms），仍未读到就保持错误态并交给后台复查（每 2 秒一次、最多 15 次，`dispose` 与用户手动启停时清掉）；复查读到设置后走同一套 `applyStartupSettings`。正常路径（第一次就读到）行为不变。
 - 2026-12-27 事件：本轮开始时 Alma 并非「未改动」状态——插件已装且启用，私有设置 `featureEnabled=true`、全局设置指向 23901、状态栏「术语库增强」，且有外部操作在并发执行 `voice-glossary.enable` / `disable`（日志里有 03:30:28Z 与 03:31:48Z 两条 `enableCheck`）。本轮没有发起真实计费转写。
 
 ## AI / Tooling Decisions
@@ -57,3 +58,4 @@ Update this after major decisions, completed phases, or bugs that future agents 
 - [x] 复审 round 2 遗留项修复：N1 首次启用分支保留已有快照（不把指向本插件的脏值写成原值）、N2 `kept-stopped` 通知文案、N3 面板删除时如实提示同名违规条目仍留盘、N4 删掉未用的 `STATUS_TEXT_PORT_BUSY`；`node --test tests/` 119 项全绿（新增 4 项回归）
 - [x] 独立审查两轮通过（`docs/review-implementation-AlmaVoiceGlossary.md`）：生命周期、设置快照、写盘合并与测试缺口的缺陷全部修复并有回归测试，`node --test tests/` 119 项全绿
 - [x] 运行时验收（`docs/acceptance-AlmaVoiceGlossary.md`）：AC1/AC3/AC5/AC6/AC8/AC11 通过，AC2/AC9/AC10 部分通过，AC4/AC7 未验证（需重启 Alma 带 `ALMA_VOICE_GLOSSARY_UPSTREAM` 或重启时序）；插件已安装、`featureEnabled=false`
+- [x] 启动竞态修复（用户重启 Alma 后状态栏卡在「错误：读不到 Alma 设置」）：`activate` 读设置加有界重试 + 后台复查，`dispose`/手动启停清理定时器；`tests/main.test.ts` 新增 6 项启动竞态回归（API 晚就绪、一直读不到、后台复查补对齐、dispose 后不再复查），`node --test tests/` 125 项全绿

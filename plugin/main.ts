@@ -25,6 +25,11 @@ import {
   SETTING_FEATURE_ENABLED,
   SETTING_LOCAL_TOKEN,
   SETTING_SNAPSHOT,
+  STARTUP_SETTINGS_ATTEMPT_TIMEOUT_MS,
+  STARTUP_SETTINGS_RECHECK_MAX,
+  STARTUP_SETTINGS_RECHECK_MS,
+  STARTUP_SETTINGS_RETRY_MS,
+  STARTUP_SETTINGS_WAIT_MS,
   STATUS_BAR_ID,
   STATUS_TEXT_GLOSSARY_CORRUPT,
   STATUS_TEXT_NO_KEY,
@@ -61,7 +66,7 @@ import {
   verifyEnableSettings,
   writeAlmaSettings,
 } from "./settings-bridge.ts";
-import type { AlmaSettings, SettingsSnapshot } from "./settings-bridge.ts";
+import type { AlmaSettings, SettingsRead, SettingsSnapshot } from "./settings-bridge.ts";
 import { StatusState, appendLogLine, redactSummary } from "./state.ts";
 import {
   buildPrimaryBody,
@@ -98,6 +103,11 @@ export type PluginDeps = {
   glossaryFile?: string;
   logFile?: string;
   exportsDir?: string;
+  /** 启动期等 Alma 设置接口就绪的时长 / 重试间隔 / 后台复查间隔与次数（默认取 constants.ts）。 */
+  startupWaitMs?: number;
+  startupRetryMs?: number;
+  startupRecheckMs?: number;
+  startupRecheckMax?: number;
 };
 
 // 进程内只激活一次；重复调用返回同一个句柄。
@@ -147,6 +157,10 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
   const localBaseUrl = `http://127.0.0.1:${localPort}`;
   const settingsTimeoutMs = deps.settingsTimeoutMs ?? SETTINGS_TIMEOUT_MS;
   const disposeBudgetMs = deps.disposeBudgetMs ?? DISPOSE_BUDGET_MS;
+  const startupWaitMs = deps.startupWaitMs ?? STARTUP_SETTINGS_WAIT_MS;
+  const startupRetryMs = deps.startupRetryMs ?? STARTUP_SETTINGS_RETRY_MS;
+  const startupRecheckMs = deps.startupRecheckMs ?? STARTUP_SETTINGS_RECHECK_MS;
+  const startupRecheckMax = deps.startupRecheckMax ?? STARTUP_SETTINGS_RECHECK_MAX;
   const glossaryFile = deps.glossaryFile ?? GLOSSARY_FILE;
   const logFile = deps.logFile ?? LOG_FILE;
   const exportsDir = deps.exportsDir ?? EXPORTS_DIR;
@@ -415,6 +429,8 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
     if (disposed) return { ok: false, reason: "disposed" };
     if (mutating) return { ok: false, reason: "busy" };
     mutating = true;
+    // 用户手动启用优先于启动期的后台复查（两者互斥跑在 mutating 上）。
+    cancelStartupRecheck();
     const wasEnabled = featureEnabled === true;
     const fail = (reason: string, code: string, outcome: EnableOutcome) => {
       state.onEnableFailure(reason);
@@ -527,6 +543,7 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
     if (disposed) return { ok: false, reason: "disposed" };
     if (mutating) return { ok: false, reason: "busy" };
     mutating = true;
+    cancelStartupRecheck();
     try {
       const read = await readSettings();
       // 读不到设置时无法判断是否被用户改道，按仍指向本插件处理，避免语音停在打不通的端口上。
@@ -859,6 +876,10 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
   resolveUpstream();
 
   let lastSettings: AlmaSettings | null = null;
+  /** 启动期没读到 Alma 设置，等后台复查（读到后再走同一套启动对齐）。 */
+  let startupPending = false;
+  let recheckTimer: ReturnType<typeof setTimeout> | null = null;
+  let recheckAttempts = 0;
 
   /**
    * 绑定失败、自检失败、对齐失败时的收尾：存在脏指向就把设置恢复回去并关掉 featureEnabled。
@@ -882,15 +903,17 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
     safeLog("warn", `激活时${reason}`);
   };
 
-  const read = await readSettings();
-  if (!read.ok) {
-    // 读不到 Alma 设置时不监听端口
-    state.onEnableFailure(STATUS_TEXT_SETTINGS_UNREADABLE);
-    safeLog("warn", `激活时读不到 Alma 设置：${read.error}`);
-  } else {
-    lastSettings = read.settings;
-    const dirty = isLocalPointer(read.settings, localBaseUrl);
-    apiKey = readApiKey(read.settings, env);
+  /**
+   * 读到 Alma 设置后的启动对齐：featureEnabled=true 时绑端口、自检、对齐设置；
+   * false 时不监听端口、恢复崩溃残留的脏指向。
+   * 激活时第一次读到设置走它；启动期 API 未就绪的后台复查读到设置后也走同一套。
+   */
+  const applyStartupSettings = async (settings: AlmaSettings): Promise<void> => {
+    // 后台复查可能和 dispose 撞在一起：已经开始释放就直接放弃，别在 dispose 之后再绑端口。
+    if (disposed) return;
+    lastSettings = settings;
+    const dirty = isLocalPointer(settings, localBaseUrl);
+    apiKey = readApiKey(settings, env);
 
     if (featureEnabled) {
       if (!localToken) await persistToken(crypto.randomBytes(32).toString("hex"));
@@ -905,8 +928,8 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
         } else {
           // 快照是停用命令唯一的恢复来源：刷新或「停用插件后重新启用」都可能留下 featureEnabled=true 而快照缺失，
           // 所以在写 buildEnablePatch 之前兜底补抓一次（已有快照时不覆盖）。
-          await ensureSnapshot(read.settings, "激活时");
-          const previousProvider = (read.settings.whisper as Record<string, unknown> | undefined)?.provider;
+          await ensureSnapshot(settings, "激活时");
+          const previousProvider = (settings.whisper as Record<string, unknown> | undefined)?.provider;
           const put = await writeSettings(buildEnablePatch(localToken, localBaseUrl));
           let verified = false;
           if (put.ok) {
@@ -935,6 +958,106 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
       }
       state.onDisabled();
     }
+    // 对齐过程中被 dispose 打断：刚绑上的端口（或刚写的设置）要收回去，别留一个没人管的监听。
+    if (disposed) {
+      await server.stop();
+      return;
+    }
+    refreshStatus();
+    postPanelState();
+  };
+
+  const sleep = (ms: number) =>
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, ms);
+    });
+
+  /**
+   * 启动期读 /api/settings 的有界等待。Alma 重启时先起插件激活链、后让 HTTP API 监听起来
+   * （server.mjs 里插件激活是后台链，与 API 监听并发），所以第一次读设置很可能被拒（ECONNREFUSED）。
+   * 这里按短间隔重试到 startupWaitMs 为止；仍没读到就保持错误状态、不监听端口，并交给后台复查。
+   * 有界是为了不把 Alma 的串行激活链拖太久（Alma 逐个 await 激活插件）。
+   */
+  const readSettingsAtStartup = async (): Promise<SettingsRead> => {
+    const deadline = Date.now() + Math.max(0, startupWaitMs);
+    const attemptTimeout = () => {
+      const remaining = deadline - Date.now();
+      return Math.max(1, Math.min(STARTUP_SETTINGS_ATTEMPT_TIMEOUT_MS, remaining > 0 ? remaining : 1));
+    };
+    let result = await readSettings(attemptTimeout());
+    while (!result.ok && Date.now() + startupRetryMs <= deadline) {
+      await sleep(startupRetryMs);
+      result = await readSettings(attemptTimeout());
+    }
+    return result;
+  };
+
+  const stopStartupRecheck = (): void => {
+    if (recheckTimer !== null) {
+      clearTimeout(recheckTimer);
+      recheckTimer = null;
+    }
+  };
+
+  /** 用户手动启用/停用后不再需要启动期的后台复查（两者互斥跑在 mutating 上）。 */
+  const cancelStartupRecheck = (): void => {
+    startupPending = false;
+    stopStartupRecheck();
+  };
+
+  const scheduleStartupRecheck = (): void => {
+    if (disposed || recheckTimer !== null) return;
+    if (recheckAttempts >= startupRecheckMax) {
+      safeLog(
+        "warn",
+        `启动期复查 Alma 设置 ${recheckAttempts} 次仍未就绪，保持错误状态（端口未监听）：${STATUS_TEXT_SETTINGS_UNREADABLE}`,
+      );
+      return;
+    }
+    recheckTimer = setTimeout(() => {
+      recheckTimer = null;
+      void runStartupRecheck();
+    }, Math.max(1, startupRecheckMs));
+    // 别让复查定时器拖住进程退出；Alma 长期运行，dispose 时也会清掉它。
+    (recheckTimer as { unref?: () => void }).unref?.();
+  };
+
+  const runStartupRecheck = async (): Promise<void> => {
+    if (disposed) return;
+    recheckAttempts += 1;
+    // 用户的启用/停用命令正在跑时让路，下一次再来。
+    if (mutating) {
+      scheduleStartupRecheck();
+      return;
+    }
+    mutating = true;
+    try {
+      const read = await readSettings();
+      if (disposed) return;
+      if (!read.ok) {
+        safeLog("warn", `启动期复查仍读不到 Alma 设置（第 ${recheckAttempts} 次）：${read.error}`);
+        scheduleStartupRecheck();
+        return;
+      }
+      startupPending = false;
+      safeLog("info", `启动期复查读到了 Alma 设置（第 ${recheckAttempts} 次），补上启动对齐`);
+      await applyStartupSettings(read.settings);
+    } catch (error) {
+      safeLog("warn", `启动期复查异常：${describeError(error)}`);
+      scheduleStartupRecheck();
+    } finally {
+      mutating = false;
+    }
+  };
+
+  const read = await readSettingsAtStartup();
+  if (!read.ok) {
+    // 读不到 Alma 设置时不监听端口；若只是 API 还没就绪，后台复查会补上对齐（见下方 scheduleStartupRecheck）。
+    state.onEnableFailure(STATUS_TEXT_SETTINGS_UNREADABLE);
+    safeLog("warn", `激活时读不到 Alma 设置：${read.error}`);
+    startupPending = true;
+  } else {
+    await applyStartupSettings(read.settings);
   }
 
   // 状态栏
@@ -1004,6 +1127,10 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
   });
   registerCommand("export", "导出语音术语库", async () => runExport());
 
+  // 启动期没读到 Alma 设置（多半是 Alma 的 HTTP API 还没监听起来）：后台有界复查，
+  // 读到后补上同一套启动对齐。状态栏/面板/命令已注册好，复查成功时它们都能被刷新到。
+  if (startupPending) scheduleStartupRecheck();
+
   // -------------------------------------------------------------------------
   // dispose：先恢复设置再关端口，整段耗时收在 DISPOSE_BUDGET_MS 内
   // -------------------------------------------------------------------------
@@ -1011,6 +1138,8 @@ async function boot(context: any, deps: PluginDeps = {}): Promise<PluginRuntime>
   const dispose = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
+    // 先停掉启动期的后台复查，免得它在释放过程中又去读设置或绑端口。
+    stopStartupRecheck();
     const deadline = Date.now() + disposeBudgetMs;
     const remaining = () => Math.max(0, deadline - Date.now());
     const budgetFor = (cap: number) => Math.max(1, Math.min(cap, remaining()));

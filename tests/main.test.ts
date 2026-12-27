@@ -70,8 +70,23 @@ function mergeDeep(base: any, patch: any): any {
 // 回环假服务：Alma 设置与上游桩
 // ---------------------------------------------------------------------------
 
-async function startAlmaStub(initial: Record<string, any>) {
-  const state: any = { settings: structuredClone(initial), puts: [] as any[], hang: false, failPutTimes: 0 };
+/**
+ * 假 Alma 设置服务。`deferListen` 用来复刻重启时序：先不起监听（连接被拒），过一会儿再 `listen()`。
+ * `failGetTimes` / `failGetAlways` 让 GET 先失败（模拟 API 还没就绪），`gets` 记 GET 次数。
+ */
+async function startAlmaStub(
+  initial: Record<string, any>,
+  options: { port?: number; deferListen?: boolean } = {},
+) {
+  const state: any = {
+    settings: structuredClone(initial),
+    puts: [] as any[],
+    hang: false,
+    failPutTimes: 0,
+    gets: 0,
+    failGetTimes: 0,
+    failGetAlways: false,
+  };
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(chunk));
@@ -84,6 +99,13 @@ async function startAlmaStub(initial: Record<string, any>) {
           return;
         }
         if (req.method === "GET") {
+          state.gets += 1;
+          if (state.failGetAlways || state.failGetTimes > 0) {
+            if (state.failGetTimes > 0) state.failGetTimes -= 1;
+            res.writeHead(503, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "starting" }));
+            return;
+          }
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify(state.settings));
           return;
@@ -113,12 +135,34 @@ async function startAlmaStub(initial: Record<string, any>) {
       reply();
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  state.url = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+  let listening = false;
+  state.url = options.port !== undefined ? `http://127.0.0.1:${options.port}` : "";
+  state.listen = () =>
+    new Promise<void>((resolve, reject) => {
+      if (listening) {
+        resolve();
+        return;
+      }
+      listening = true;
+      const onError = (error: unknown) => reject(error);
+      server.once("error", onError);
+      server.listen(options.port ?? 0, "127.0.0.1", () => {
+        server.removeListener("error", onError);
+        if (state.url === "") {
+          const address = server.address();
+          state.url = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+        }
+        resolve();
+      });
+    });
+  if (options.deferListen !== true) await state.listen();
   state.close = () =>
     new Promise<void>((resolve) => {
       server.closeAllConnections?.();
+      if (!listening) {
+        resolve();
+        return;
+      }
       server.close(() => resolve());
     });
   return state;
@@ -255,14 +299,31 @@ function makeContext() {
 // ---------------------------------------------------------------------------
 
 async function setup(
-  options: { settings?: Record<string, any>; store?: Record<string, unknown>; deps?: Partial<PluginDeps>; localPort?: number } = {},
+  options: {
+    settings?: Record<string, any>;
+    store?: Record<string, unknown>;
+    deps?: Partial<PluginDeps>;
+    localPort?: number;
+    /** 启动竞态夹具：固定 Alma 端口 / 先不监听 / 过多久才监听 / GET 先失败几次（-1 表示一直失败）。 */
+    almaPort?: number;
+    deferAlmaListen?: boolean;
+    listenAlmaAfterMs?: number;
+    almaFailGets?: number;
+  } = {},
 ) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vg-main-test-"));
   const glossaryFile = path.join(dir, "glossary.json");
   const logFile = path.join(dir, "logs", "voice-glossary.log");
   const exportsDir = path.join(dir, "exports");
   const localPort = options.localPort ?? (await freePort());
-  const alma = await startAlmaStub(options.settings ?? originalSettings());
+  const alma = await startAlmaStub(options.settings ?? originalSettings(), {
+    port: options.almaPort,
+    deferListen: options.deferAlmaListen === true,
+  });
+  if (options.almaFailGets !== undefined) {
+    if (options.almaFailGets < 0) alma.failGetAlways = true;
+    else alma.failGetTimes = options.almaFailGets;
+  }
   const upstream = await startUpstreamStub();
   const ctx = makeContext();
   for (const [key, value] of Object.entries(options.store ?? {})) ctx.store.set(key, value);
@@ -276,6 +337,15 @@ async function setup(
     exportsDir,
     ...(options.deps ?? {}),
   };
+  // 启动竞态：Alma 的 HTTP API 在 activate 进行到一半时才开始监听。
+  let listenTimer: ReturnType<typeof setTimeout> | null = null;
+  if (options.listenAlmaAfterMs !== undefined) {
+    listenTimer = setTimeout(() => {
+      listenTimer = null;
+      void alma.listen();
+    }, options.listenAlmaAfterMs);
+    listenTimer.unref?.();
+  }
   const handle = await activate(ctx.context, deps);
   const localBaseUrl = `http://127.0.0.1:${localPort}`;
   // 兜底：上游覆盖必须真的生效，否则启用流程会打真实百炼端点（既慢又可能计费）。
@@ -302,6 +372,10 @@ async function setup(
     },
     transcribe: async () => transcribeLocal(localBaseUrl, String(ctx.store.get("localToken") ?? "")),
     teardown: async () => {
+      if (listenTimer !== null) {
+        clearTimeout(listenTimer);
+        listenTimer = null;
+      }
       await handle.dispose();
       await alma.close();
       await upstream.close();
@@ -1014,6 +1088,169 @@ test("编排：dispose 在预算内返回，即使 Alma 设置接口很慢且有
 
     await inflight;
     assert.ok(h.logs.some((line) => line.includes("dispose")), "慢响应被记进日志");
+  } finally {
+    await h.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 启动竞态：Alma 重启时先起插件激活链、后让 HTTP API 监听，
+// 所以 activate 里第一次 GET /api/settings 可能被拒（ECONNREFUSED）。
+// ---------------------------------------------------------------------------
+
+test("启动竞态：API 晚就绪时 activate 有界等待后进入未启用状态（不显示错误）", async () => {
+  const almaPort = await freePort();
+  const h = await setup({
+    almaPort,
+    deferAlmaListen: true,
+    listenAlmaAfterMs: 300,
+    deps: { startupWaitMs: 2000, startupRetryMs: 50, startupRecheckMs: 5000, startupRecheckMax: 1 },
+  });
+  try {
+    assert.equal(h.statusItems[0].text, "未启用");
+    assert.ok(h.alma.gets >= 1, "API 起来后读到了设置");
+    assert.equal(h.alma.puts.length, 0, "未启用时不改全局设置");
+    assert.equal(h.store.get("featureEnabled") ?? false, false);
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`), "未启用不监听端口");
+    assert.equal(
+      h.logs.some((line) => line.includes("读不到 Alma 设置")),
+      false,
+      "等待成功时不该留下「读不到 Alma 设置」的日志",
+    );
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("启动竞态：API 晚就绪且 featureEnabled=true 时 activate 最终绑端口并对齐设置", async () => {
+  const almaPort = await freePort();
+  const localPort = await freePort();
+  const h = await setup({
+    almaPort,
+    localPort,
+    deferAlmaListen: true,
+    listenAlmaAfterMs: 300,
+    store: {
+      featureEnabled: true,
+      localToken: "c".repeat(64),
+      settingsSnapshot: {
+        whisper: originalSettings().whisper,
+        openaiCompatible: null,
+        capturedAt: "2026-12-27T00:00:00.000Z",
+      },
+    },
+    deps: { startupWaitMs: 2000, startupRetryMs: 50, startupRecheckMs: 5000, startupRecheckMax: 1 },
+  });
+  try {
+    assert.equal(h.statusItems[0].text, "术语库增强");
+    const health: any = await fetch(`${h.localBaseUrl}/healthz`).then((response) => response.json());
+    assert.equal(health.ok, true);
+    assert.equal(health.featureEnabled, true);
+    assert.equal(h.alma.settings.whisper.provider, "openai-compatible");
+    assert.equal(h.alma.settings.speechProviders["openai-compatible"].baseUrl, h.localBaseUrl);
+    assert.equal(h.alma.settings.speechProviders["openai-compatible"].apiKey, "c".repeat(64));
+    assert.equal(h.upstream.calls.length, 0, "启动对齐不调上游（不花钱）");
+    assert.equal((h.store.get("settingsSnapshot") as any).whisper.provider, "dashscope", "原快照保留");
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("启动竞态：设置接口一直读不到时到时限后显示错误、不监听端口，复查用尽后不再请求", async () => {
+  const almaPort = await freePort();
+  const h = await setup({
+    almaPort,
+    deferAlmaListen: true, // 全程不监听：连接被拒
+    deps: { startupWaitMs: 200, startupRetryMs: 40, startupRecheckMs: 40, startupRecheckMax: 2 },
+  });
+  try {
+    assert.equal(h.statusItems[0].text, "错误：读不到 Alma 设置");
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`), "读不到设置时不监听端口");
+    // 等两次复查都跑完（间隔 40 毫秒），再让 API 起来：不应该还有残留的复查定时器在打它
+    await sleep(250);
+    await h.alma.listen();
+    await sleep(300);
+    assert.equal(h.alma.gets, 0, "复查次数用尽后不再请求设置接口");
+    assert.ok(
+      h.logs.some((line) => line.includes("启动期复查 Alma 设置")),
+      "复查耗尽记了日志",
+    );
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("启动竞态：后台复查读到设置后把错误状态恢复为未启用", async () => {
+  const h = await setup({
+    almaFailGets: 8, // 前 8 次 GET 都 503，耗尽 activate 内的等待，交给后台复查
+    deps: { startupWaitMs: 200, startupRetryMs: 40, startupRecheckMs: 40, startupRecheckMax: 10 },
+  });
+  try {
+    assert.equal(h.statusItems[0].text, "错误：读不到 Alma 设置", "activate 返回时还没读到设置");
+    assert.ok(h.alma.gets >= 2, `activate 内应重试过设置接口，实际 ${h.alma.gets} 次`);
+    await waitFor(() => h.statusItems[0].text === "未启用", 3000, "后台复查把状态恢复为未启用");
+    assert.ok(
+      h.logs.some((line) => line.includes("启动期复查读到了 Alma 设置")),
+      "复查成功记了日志",
+    );
+    assert.equal(h.alma.puts.length, 0, "未启用不写全局设置");
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`), "未启用不监听端口");
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("启动竞态：featureEnabled=true 时后台复查读到设置后会绑定端口并对齐", async () => {
+  const localPort = await freePort();
+  const h = await setup({
+    localPort,
+    almaFailGets: 8,
+    store: {
+      featureEnabled: true,
+      localToken: "d".repeat(64),
+      settingsSnapshot: {
+        whisper: originalSettings().whisper,
+        openaiCompatible: null,
+        capturedAt: "2026-12-27T00:00:00.000Z",
+      },
+    },
+    deps: { startupWaitMs: 200, startupRetryMs: 40, startupRecheckMs: 40, startupRecheckMax: 10 },
+  });
+  try {
+    assert.equal(h.statusItems[0].text, "错误：读不到 Alma 设置");
+    await assert.rejects(() => fetch(`${h.localBaseUrl}/healthz`), "读到设置前不监听端口");
+    await waitFor(() => h.statusItems[0].text === "术语库增强", 3000, "后台复查完成启动对齐");
+    const health: any = await fetch(`${h.localBaseUrl}/healthz`).then((response) => response.json());
+    assert.equal(health.ok, true);
+    assert.equal(health.featureEnabled, true);
+    assert.equal(h.alma.settings.whisper.provider, "openai-compatible");
+    assert.equal(h.alma.settings.speechProviders["openai-compatible"].baseUrl, h.localBaseUrl);
+    assert.equal(h.alma.settings.speechProviders["openai-compatible"].apiKey, "d".repeat(64));
+    assert.equal(h.upstream.calls.length, 0, "启动对齐不调上游（不花钱）");
+    // 复查成功后本地服务能真的转写（桩上游返回 200）
+    const result = await h.transcribe();
+    assert.equal(result.status, 200);
+  } finally {
+    await h.teardown();
+  }
+});
+
+test("启动竞态：dispose 之后后台复查不再进行", async () => {
+  const h = await setup({
+    almaFailGets: -1, // 一直失败
+    deps: { startupWaitMs: 150, startupRetryMs: 30, startupRecheckMs: 40, startupRecheckMax: 50 },
+  });
+  try {
+    assert.equal(h.statusItems[0].text, "错误：读不到 Alma 设置");
+    const before = h.alma.gets;
+    await sleep(150);
+    assert.ok(h.alma.gets > before, "dispose 之前复查确实在进行");
+    await h.dispose();
+    await sleep(60); // 让可能已在途的那一次请求落地
+    const afterDispose = h.alma.gets;
+    await sleep(250);
+    assert.equal(h.alma.gets, afterDispose, "dispose 之后不再复查");
+    assert.equal(h.statusItems[0].disposed, true);
   } finally {
     await h.teardown();
   }

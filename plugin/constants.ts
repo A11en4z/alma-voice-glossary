@@ -23,6 +23,16 @@ export const TOTAL_BUDGET_MS = 15000;
 export const MIN_FALLBACK_BUDGET_MS = 3000;
 
 export const SETTINGS_TIMEOUT_MS = 1500;
+
+// 启动期读 /api/settings 的就绪等待。Alma 先起插件激活链、后把 HTTP API 监听起来，
+// 所以重启后第一次读设置可能被拒（ECONNREFUSED）。激活里按短间隔有界重试，不无限阻塞激活链；
+// 仍没读到就交给后台复查（每 2 秒一次，最多 15 次，dispose 时清掉）。
+export const STARTUP_SETTINGS_WAIT_MS = 3000;
+export const STARTUP_SETTINGS_ATTEMPT_TIMEOUT_MS = 1000;
+export const STARTUP_SETTINGS_RETRY_MS = 200;
+export const STARTUP_SETTINGS_RECHECK_MS = 2000;
+export const STARTUP_SETTINGS_RECHECK_MAX = 15;
+
 export const DISPOSE_BUDGET_MS = 4000;
 export const DISPOSE_INFLIGHT_MS = 2000;
 export const SERVER_KEEP_ALIVE_TIMEOUT_MS = 5000;
