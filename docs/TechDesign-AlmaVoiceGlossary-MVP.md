@@ -53,7 +53,7 @@
 | 常量 | `constants.ts` | 端口、路径、超时、上限 | — |
 | 词条字段 | `glossary.ts`（扩展） | `heard` 与 `note` 的规范化与校验、导入导出带字段 | 不把 `heard` 放进 `vocabulary` |
 | 文本纠正 | `heard-fix.ts`（新增） | 替换规则构建与一次扫描的精确替换 | 不做拼音近似、不记文本 |
-| 候选存储 | `candidates.ts`（新增） | `candidates.json` 与 `glossary-dismissed.json` 的读写、合并、去重、忽略与上限 | 不存转写原文 |
+| 候选存储 | `candidates.ts`（新增） | `candidates.json` 与 `glossary-dismissed.json` 的读写、合并、去重、忽略、上限，以及面板达标过滤与排序 | 不存转写原文 |
 | 候选提取 | `suggest.ts`（新增） | 提示词、请求体、响应解析、单次校验、并发与超时 | 不决定触发时机、不写词库 |
 
 `upstream.ts` 只发请求与解析响应，降级决策放在 `server.ts` 的请求流水线里，这样并发、超时与预算只有一处计算。
@@ -465,6 +465,7 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 | `SUGGEST_TERMS_MAX` | 200 | 随文本一起发的术语条数上限 |
 | `SUGGEST_MAX_PER_RUN` | 5 | 单次候选条数上限 |
 | `CANDIDATES_MAX` | 200 | 候选文件总条数上限 |
+| `CANDIDATE_MIN_COUNT` | 3 | 候选出现在面板的最小出现次数；`heard` 非空的候选不受它限制 |
 | `CANDIDATES_FILE` | `~/.config/alma/voice-glossary/candidates.json` | 候选存储 |
 | `DISMISSED_FILE` | `~/.config/alma/voice-glossary/glossary-dismissed.json` | 已忽略名单 |
 | `SETTING_SUGGEST_ENABLED` | `suggestEnabled` | 候选推荐开关，默认 true |
@@ -480,7 +481,7 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 | --- | --- | --- | --- |
 | 词条字段 | `glossary.ts`（扩展） | `heard` 与 `note` 的规范化与校验、导入导出带字段 | 不把 `heard` 放进 `vocabulary` |
 | 文本纠正 | `heard-fix.ts`（新增） | 替换规则构建与一次扫描的精确替换 | 不做拼音近似、不记文本 |
-| 候选存储 | `candidates.ts`（新增） | `candidates.json` 与 `glossary-dismissed.json` 的读写、合并、去重、忽略与上限 | 不存转写原文 |
+| 候选存储 | `candidates.ts`（新增） | `candidates.json` 与 `glossary-dismissed.json` 的读写、合并、去重、忽略、上限，以及面板达标过滤与排序 | 不存转写原文 |
 | 候选提取 | `suggest.ts`（新增） | 提示词、请求体、响应解析、单次校验、并发与超时 | 不决定触发时机、不写词库 |
 | 触发与面板 | `server.ts`（加接缝）、`main.ts`（扩展） | `onTranscribed` 接缝、两个开关的持久化、候选区面板消息、加入词库 | 不在响应路径上等待模型 |
 
@@ -541,13 +542,15 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 }
 ```
 
-**提示词要点。** 只提专有名词、术语、被念错的人名与产品名，普通人名地名不提。`name` 是正确写法，`heard` 只放这段文本里实际出现的错写、没有就空数组，不编造。已在术语库里的词不重复提，除非这段文本里出现了它的错写，这时 `name` 用术语库里的写法、`heard` 填错写。`note` 用几个词说明是谁或是什么。最多 5 条，宁缺毋滥。只输出 JSON 数组，不改写整句，不加解释与代码块。
+**提示词要点。** 只提冷门、不常见、没有术语库时容易识别错的词，范围是专有名词、人名、地名、产品名、项目代号与行业内部术语。提示词写明排除口径：常见词、通用技术词、界面常用名词（按钮、页面、列表、看板、图表、清单、弹窗、抽屉、术语库、候选词条、录音、转写这一类）与日常动词形容词都不提；这段文本里已经写对、不靠术语库也能识别对的词不提；拿不准就不提，宁可输出空数组。`name` 用这段文本里实际出现的写法，`heard` 只放这段文本里实际出现、读音或字形与 `name` 相近的错写，没有就空数组，不编造，不放整句，不放包含 `name` 本身的片段。已在术语库里的词不重复提，除非这段文本里出现了它的错写，这时 `name` 用术语库里的写法、`heard` 填错写。`note` 用几个词说明是谁或是什么。最多 5 条，宁缺毋滥。只输出 JSON 数组，不改写整句，不加解释与代码块。
 
 **输入。** 本次转写文本截断到 `SUGGEST_TEXT_MAX_CHARS`（2000 个字符），加上当前启用词条里按文件顺序的前 `SUGGEST_TERMS_MAX`（200）条术语，每条只发术语名，有 `note` 的附截断到 30 个字符的说明。权重、超级热词开关、启用状态与 `heard` 不发。
 
-**解析。** 取回复文本里第一个 `[` 到最后一个 `]` 之间的内容做 `JSON.parse`，解析失败整次丢弃。数组每项按下列规则校验，不合格的项丢弃。`name` 必须通过 `validateTerm`。`heard` 不是数组时视为空数组，每项必须通过 `validateTerm`，去重并剔除等于 `name` 的项。与现有词条术语相同的 `name` 只有带上词库里还没有的 `heard` 时才保留。与已忽略名单相同的 `name` 丢弃。同一批里两个不同候选声明同一个写法时，先出现的那个保留这项写法，后出现的只丢掉这一项写法（不丢整条候选），免得两个候选共享写法到「加入所选」时才被跨词条冲突整批拒掉。`note` 不是字符串时视为空串，超过 `NOTE_MAX_CHARS` 截断。单次最多保留 `SUGGEST_MAX_PER_RUN`（5）条，按出现顺序截断。
+**解析。** 取回复文本里第一个 `[` 到最后一个 `]` 之间的内容做 `JSON.parse`，解析失败整次丢弃。`validateSuggestItems` 增一个 `text` 入参，值是发给模型的同一段截断文本，校验按下列规则执行，不合格的项丢弃。`name` 必须通过 `validateTerm`。`heard` 不是数组时视为空数组，每项必须通过 `validateTerm`，去重并剔除等于 `name` 的项；每项必须在这段文本里出现（用 `asciiLower` 折叠大小写后做子串包含），不出现的丢掉；包含 `name` 本身的项丢掉。`name` 命中现有词条时，只有带上词库里还没有的 `heard` 才保留，`name` 用词库写法；`name` 不在词库里时，模型给的 `heard` 全部丢掉，并且 `name` 必须在这段文本里出现，否则整条丢弃。与已忽略名单相同的 `name` 丢弃。同一批里两个不同候选声明同一个写法时，先出现的那个保留这项写法，后出现的只丢掉这一项写法（不丢整条候选），免得两个候选共享写法到「加入所选」时才被跨词条冲突整批拒掉。`note` 不是字符串时视为空串，超过 `NOTE_MAX_CHARS` 截断。单次最多保留 `SUGGEST_MAX_PER_RUN`（5）条，按出现顺序截断。同一批里同名候选合并成一条，出现次数只加一次。
 
 **限流与失败。** 进程内一个布尔位保证同一时刻只跑一次提取，运行中再来的转写直接跳过并记一行日志。单次超时 `SUGGEST_TIMEOUT_MS`（8000 毫秒），用 `AbortSignal.timeout`。`dispose` 时中止在途提取。提取失败、超时、解析失败、校验后为空都只写一行 `event=suggest` 的元数据日志，不改状态栏、不弹通知、不影响已经写出的转写响应。
+
+**疑似认错复核（不做）。** 插件没有「这段文本里某个词疑似被听错」的判定能力：识别前的热词、识别后的 `heard` 精确替换与异步候选提取都不做这件事，本轮也不加。HuiYi 的做法分两步：先用拼音把文本里读音接近词库术语、但没到自动替换程度的窗口挑出来（每个字的读音至少相近、最多一个字只是相近、至少一个字读音相同，每个窗口只报一次），再把整句、这些窗口与启用术语交给大模型逐词判断「按现在的写法放在句子里合不合适」，只采纳改成词库写法的改动，不让模型改写整句；它的开关默认关闭，因为要消耗用户的大模型额度。要做的话先得解决一个问题：词库里没有的词没有正确写法可核对，模型判错了也无从验证。
 
 ### 候选存储
 
@@ -562,7 +565,13 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 }
 ```
 
-合并按 `termKey(name)`：`count` 累加，`heard` 合并去重，`note` 保留先出现的非空值，`firstSeen` 保留最早，`lastSeen` 取最新。总数超过 `CANDIDATES_MAX`（200）时淘汰 `lastSeen` 最旧的一条。文件损坏时按空候选处理，并把原文件改名为 `candidates.corrupt-<时间戳>.json`，同一份内容只备份一次（按 `mtimeMs` 与 `size` 记签名，与术语库同一口径）。写盘走与术语库相同的「临时文件 → `fsync` → 原子改名」，实现时把 `writeGlossaryAtomic` 里的原子写抽成通用函数共用。
+合并按 `termKey(name)`：`count` 累加，`heard` 合并去重，`note` 保留先出现的非空值，`firstSeen` 保留最早，`lastSeen` 取最新。总数超过 `CANDIDATES_MAX`（200）时淘汰 `lastSeen` 最旧的一条。
+
+`candidates.ts` 增一个纯函数 `selectPanelCandidates(entries, minCount)`：只保留 `count >= minCount` 或 `heard` 非空的条目，返回排好序的达标条目与未达标条数。排序是 `heard` 非空的在前，再按 `count` 降序，再按 `termKey(name)` 升序。`main.ts` 的 `buildPanelCandidates` 用它生成面板状态：达标条目进 `entries`，`total` 是文件里的全部条数，`shown` 是达标条数，`pending` 是未达标条数，另带 `minCount`。没到门槛的候选继续留在文件里累加次数，不因为没显示就被清掉，也不提供手动清理入口，只能靠累计达标或被 200 条上限淘汰。面板只渲染 `entries`，过滤只做这一处。
+
+文件损坏时按空候选处理，并把原文件改名为 `candidates.corrupt-<时间戳>.json`，同一份内容只备份一次（按 `mtimeMs` 与 `size` 记签名，与术语库同一口径）。写盘走与术语库相同的「临时文件 → `fsync` → 原子改名」，实现时把 `writeGlossaryAtomic` 里的原子写抽成通用函数共用。
+
+本机现有的 `candidates.json` 是旧口径的产物：23 条里多数 `count` 为 1，两条的 `heard` 是整句话。改版时由实现者删除这个文件一次，插件按空候选重新累计；`glossary-dismissed.json` 不动。
 
 已忽略名单 `~/.config/alma/voice-glossary/glossary-dismissed.json` 存 `{"version":1,"names":["…"]}`，判重按 `termKey`，名单里的名字不再进候选文件。
 
@@ -570,11 +579,11 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 
 ### 面板
 
-面板状态消息 `state` 新增三处。`glossary.entries[]` 每项带 `heard` 与 `note`。`candidates` 带 `total`、`shown`、`corrupt`、`reason` 与 `entries[]`，每项含 `name`、`note`、`heard`、`count`、`lastSeen`。`settings` 带 `suggestEnabled` 与 `heardFixEnabled`。
+面板状态消息 `state` 新增三处。`glossary.entries[]` 每项带 `heard` 与 `note`。`candidates` 带 `total`、`shown`、`pending`、`minCount`、`corrupt`、`reason` 与 `entries[]`，`entries[]` 只含达标候选，每项含 `name`、`note`、`heard`、`count`、`lastSeen`。`settings` 带 `suggestEnabled` 与 `heardFixEnabled`。
 
 面板到插件的消息新增四种，原有消息不变。`update` 与 `add` 增加可选 `heard`（字符串数组）。`candidateAdd { names: string[] }` 加入所选。`candidateDismiss { names: string[] }` 忽略所选。`setSuggestEnabled { enabled: boolean }` 与 `setHeardFixEnabled { enabled: boolean }` 写插件私有设置。
 
-候选区的行沿用现有 `.entry` 结构与 `--alma-*` 变量：有 `heard` 的候选默认勾选，按钮是「加入所选（N）」与「忽略所选」，空态写「没有新的候选词」。候选文件损坏时（`corrupt` 为 true）候选区上方显示横幅，写明损坏原因与「已改名备份并按空候选处理」。词条行下方多一行「可能被识别成：xxx、yyy」，行内一个文本框编辑写法。
+候选区的行沿用现有 `.entry` 结构与 `--alma-*` 变量：有 `heard` 的候选默认勾选，按钮是「加入所选（N）」与「忽略所选」。候选区标题右侧写「共 N 条达标」，卡片底部写「出现 3 次以上的词、或词库里的词被听错时才会出现在这里；另有 M 条出现不足 3 次，达标后出现」。空态在有未达标候选时写「暂时没有达到门槛的候选词（M 条出现不足 3 次）」，没有未达标候选时写「没有新的候选词」。候选文件损坏时（`corrupt` 为 true）候选区上方显示横幅，写明损坏原因与「已改名备份并按空候选处理」。词条行下方多一行「可能被识别成：xxx、yyy」，行内一个文本框编辑写法。
 
 写法输入框的约定：多个写法用顿号、逗号、竖线、分号与换行分隔，半角与全角都认。写法本身含这些分隔符或反斜杠时前面加反斜杠转义，回填按同一规则转义，解析与回填可逆，带分隔符的写法不会被切成两项。
 
@@ -603,9 +612,9 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 
 现有 125 项测试的语义不变，v2 的用例单列在新文件里。
 
-`tests/heard-fix.test.ts` 覆盖中文子串替换、ASCII 整词边界与大小写不敏感、最长优先、一次扫描不二次替换、停用词条不参与、写法与术语同名剔除、写法歧义剔除、开关关闭不替换。`tests/candidates.test.ts` 覆盖 `heard` 与 `note` 的规范化与违规、候选合并去重与计数、忽略名单、200 条上限与淘汰、损坏文件处理、加入词库的合并规则。`tests/suggest.test.ts` 覆盖请求体与提示词、响应解析（纯 JSON、代码块包裹、多余文字、非法 JSON）、单次 5 条截断、校验丢弃、并发跳过、超时、注入的假响应。
+`tests/heard-fix.test.ts` 覆盖中文子串替换、ASCII 整词边界与大小写不敏感、最长优先、一次扫描不二次替换、停用词条不参与、写法与术语同名剔除、写法歧义剔除、开关关闭不替换。`tests/candidates.test.ts` 覆盖 `heard` 与 `note` 的规范化与违规、候选合并去重与计数、忽略名单、200 条上限与淘汰、损坏文件处理、加入词库的合并规则，以及面板达标过滤与排序（门槛、`heard` 直通、`count` 降序、名字次序）。`tests/suggest.test.ts` 覆盖请求体与提示词（提示词含排除口径与 `heard` 规则）、响应解析（纯 JSON、代码块包裹、多余文字、非法 JSON）、单次 5 条截断、校验丢弃（`name` 不在文本里、`heard` 不在文本里、`heard` 含 `name`、词库里没有的词丢掉 `heard`、词库术语的错写保留）、并发跳过、超时、注入的假响应。
 
-`tests/glossary.test.ts` 追加旧文件无 `heard` 的兼容、导入导出带 `heard`、写盘保留外部违规条目里的 `heard`。`tests/server-pipeline.test.ts` 追加响应文本经过纠正、`fixed` 日志字段、`onTranscribed` 在响应写出之后触发且回调抛错不影响响应。`tests/main.test.ts` 追加面板消息（`candidateAdd`、`candidateDismiss`、两个开关的持久化、行内编辑 `heard`）、候选提取失败静默、`dispose` 中止在途提取。
+`tests/glossary.test.ts` 追加旧文件无 `heard` 的兼容、导入导出带 `heard`、写盘保留外部违规条目里的 `heard`。`tests/server-pipeline.test.ts` 追加响应文本经过纠正、`fixed` 日志字段、`onTranscribed` 在响应写出之后触发且回调抛错不影响响应。`tests/main.test.ts` 追加面板消息（`candidateAdd`、`candidateDismiss`、两个开关的持久化、行内编辑 `heard`）、候选提取失败静默、`dispose` 中止在途提取、面板状态只下发达标候选并带 `pending` 与 `minCount`、没到门槛的候选留在文件里累加次数、同一段文本里重复出现只加一次。
 
 ### 隐私与成本
 
@@ -698,10 +707,10 @@ WAV 只解析头、不重采样。解析头是为了拿到采样率与音频时�
 - Timeline: 未指定
 - Mode: Guided
 - Constraints: 不修改 Alma 服务端源码；不用 OpenAI/GPT/Codex；术语库存本地；密钥不写入术语库文件、日志、错误响应与源码；本地服务只绑 127.0.0.1:23901；转写文本只发百炼文本生成端点且不落盘；实现交给 herdr 里的编码 agent
-- Decisions: 插件内本地转写服务；主链路 `qwen-audio-3.1-asr-flash` 加即时热词；降级 `qwen3-asr-flash` 直连一次；端口固定 23901；WAV 只解析头不重采样；每次请求同步读盘；未启用时不监听端口；测试用上游覆盖只认环境变量；状态栏四态固定文本；v2 的 `heard` 只做精确替换且不进热词；候选提取用百炼文本模型 `qwen-flash`、响应后异步触发、用户勾选后才写词库
+- Decisions: 插件内本地转写服务；主链路 `qwen-audio-3.1-asr-flash` 加即时热词；降级 `qwen3-asr-flash` 直连一次；端口固定 23901；WAV 只解析头不重采样；每次请求同步读盘；未启用时不监听端口；测试用上游覆盖只认环境变量；状态栏四态固定文本；v2 的 `heard` 只做精确替换且不进热词；候选提取用百炼文本模型 `qwen-flash`、响应后异步触发、用户勾选后才写词库；v2.1 候选只提冷门易错词，`name` 必须在文本里出现（词库术语的错写除外），词库里没有的词不带 `heard`；面板只显示 `count >= 3` 或 `heard` 非空的候选
 - Source files: `docs/PRD-AlmaVoiceGlossary-MVP.md`；`docs/research-AlmaVoiceGlossary.md`；`docs/spike1-bun-plugin.md`；`docs/spike2-client-timing.md`；`docs/spike3-upstream-cost.md`；`D:\Alma\alma-server\lib\server.mjs`；`D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`；`D:\HuiYi\work\src\src\HuiYi.Core\Glossary.cs`、`GlossaryCandidates.cs`、`GlossaryCandidatesWindow.cs`（只读参考）
-- Open questions: 桌面客户端 5 项（生效延迟、是否强制 `apiKey` 非空、转写超时、真实录音格式、正常退出是否调 `dispose`）加上游 base64 体积上限与 token 封顶机制，见「待实测确认的假设」；文本模型 `qwen-flash` 的公开单价待核实；候选推荐与易听成写法纠正的默认开关取值待老板拍板
-- Next stage: v2 已实现、独立审查通过、真机验收完成（AC12–AC15 通过、AC16/17 部分通过，见 docs/acceptance-AlmaVoiceGlossary.md）；剩余：需带 ALMA_VOICE_GLOSSARY_UPSTREAM 重启 Alma 的桩验证（AC4/AC9/AC10/AC13–AC17 桩段）、AC2 的 T2 资产、桌面端 UI 人工核对
+- Open questions: 桌面客户端 5 项（生效延迟、是否强制 `apiKey` 非空、转写超时、真实录音格式、正常退出是否调 `dispose`）加上游 base64 体积上限与 token 封顶机制，见「待实测确认的假设」；文本模型 `qwen-flash` 的公开单价待核实；候选推荐与易听成写法纠正的默认开关取值待老板拍板；转写后疑似认错复核要不要做，见「疑似认错复核（不做）」
+- Next stage: v2.1 需求与设计已写完，待实现
 
 ---
 

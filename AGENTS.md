@@ -48,7 +48,8 @@ Read only the documents needed for the task. Current progress belongs in `MEMORY
 - 测试接缝只有环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM`，值必须匹配 `^http://(127\.0\.0\.1|localhost):\d+$`，不匹配时忽略并 `logger.warn`。它不进清单、插件设置与面板，必须在 Alma 启动前设好。
 - 不使用任何 OpenAI/GPT/Codex 相关服务与工具，插件内不调本地 whisper。
 - `heard` 不进 `vocabulary`、不占 2000 与 50 的额度，它只用于面板展示与返回文本的精确替换。替换只对启用词条生效，只做精确匹配（中文子串、ASCII 整词边界且大小写不敏感）；写法与任一词条术语相同、或被两个术语同时声明时不替换（歧义判断含停用词条的声明；被剔除的规则数写进转写日志的 `heardSkipped`）。
-- 候选词只推荐、不自动写词库，加入必须由用户在面板勾选。`candidates.json` 只存 name、note、heard、计数与时间，不存转写原文。
+- 候选词只推荐、不自动写词库，加入必须由用户在面板勾选。`candidates.json` 只存 name、note、heard、计数与时间，不存转写原文。面板只显示出现 3 次以上（`CANDIDATE_MIN_COUNT`）或 `heard` 非空的候选，没到门槛的候选留在文件里累加次数、不显示也不提供清理入口。
+- 候选提取只提冷门、容易识别错的专有名词。`name` 必须是这段文本里出现的写法（词库术语的错写除外），`heard` 必须是文本里出现的错写且不含 `name` 本身，词库里没有的词不带 `heard`。本机旧的 `candidates.json` 按旧口径攒的条目不作数，改版时删掉一次。
 - 候选提取在响应写出之后异步执行，同一时刻只跑一次，失败只写一行 `event=suggest` 日志，不改状态栏、不弹通知。
 - 测试桩要同时处理识别端点与文本生成端点两条路径，按请求路径与请求体的 `model` 字段区分。
 
