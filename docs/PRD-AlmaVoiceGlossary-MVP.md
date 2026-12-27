@@ -180,7 +180,7 @@ Alma 语音术语库让中文口述里的专有名词按用户维护的写法转
 - Decisions: 热词走本地术语库加即时热词；识别模型 `qwen-audio-3.1-asr-flash`；中间层为插件内本地转写服务；术语库文件 `~/.config/alma/voice-glossary/glossary.json`；两档链路加显式失败；改全局设置走 `PUT /api/settings`；密钥默认复用 `speechProviders.dashscope.apiKey`；只写元数据日志；v2 的 `heard` 只做展示与精确替换；候选词用百炼文本模型 `qwen-flash` 提取、用户勾选后才写词库；转写文本不落盘
 - Source files: `docs/research-AlmaVoiceGlossary.md`；`docs/spike1-bun-plugin.md`；`docs/spike2-client-timing.md`；`docs/spike3-upstream-cost.md`；`D:\Alma\alma-server\lib\server.mjs`；`D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`；`D:\HuiYi\work\src\src\HuiYi.Core\Glossary.cs`、`GlossaryCandidates.cs`、`GlossaryCandidatesWindow.cs`（只读参考）
 - Open questions: 桌面客户端 5 项（`PUT /api/settings` 后生效延迟、是否强制 `openai-compatible.apiKey` 非空、转写超时值、真实录音格式与请求头、正常退出是否调用 `dispose`）；上游 base64 音频体积上限；上游 token 在 500 条热词后封顶的机制；文本模型 `qwen-flash` 的公开单价待核实；候选推荐与易听成写法纠正的默认开关取值
-- Next stage: MVP 实现与验收已完成（见 `docs/acceptance-AlmaVoiceGlossary.md`）；v2 增量的需求与设计已写完，文本模型已定为 `qwen-flash`，等老板确认默认开关取值后进实现
+- Next stage: v2 已实现、独立审查通过、真机验收完成（AC12–AC15 通过、AC16/17 部分通过，见 docs/acceptance-AlmaVoiceGlossary.md）；剩余：需带 ALMA_VOICE_GLOSSARY_UPSTREAM 重启 Alma 的桩验证（AC4/AC9/AC10/AC13–AC17 桩段）、AC2 的 T2 资产、桌面端 UI 人工核对
 
 ---
 

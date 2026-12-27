@@ -408,6 +408,8 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 | `tier` | `enhanced`、`fallback` 或 `none` |
 | `hotwords` | 这次成功响应对应的请求实际带的热词数量：`tier=enhanced` 记真实注入数，`tier=fallback` 记 0；失败日志（`tier=none`）记主链路尝试注入的数量 |
 | `superHotwords` | `hotwords` 里权重 50 的数量，口径同上 |
+| `fixed` | 本次易听成写法替换的命中次数；主链路与降级链路都做替换，只记数字不记文本 |
+| `heardSkipped` | 本次被剔除的纠正规则数（写法与任一词条术语相同、写法被两个术语声明）；`heardFixEnabled` 关闭时恒为 0 |
 | `localMs` | 本地总耗时 |
 | `upstreamMs` | 上游耗时，含降级则累加 |
 | `inputTokens`、`outputTokens` | 上游返回 `usage` 时记录，否则为 `null` |
@@ -420,11 +422,11 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 
 ### 仅测试用的上游地址覆盖
 
-环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM` 存在时，主链路与降级链路都改用它作为端点；未设置时固定用百炼北京端点。这个接缝只读环境变量，不进清单配置、不进插件设置、不进面板，生产路径没有界面能改它。值必须匹配 `^http://(127\.0\.0\.1|localhost):\d+$`，只允许回环桩的裸 origin，不能带路径；不匹配时忽略该变量并 `logger.warn`，此时插件照常打真实百炼端点。该变量只读 Alma 进程的环境，必须在 Alma 启动前设好。Alma 自己就用 `ALMA_TEST_PLUGIN_REGISTRY_URL` 做同类的事。
+环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM` 存在时，主链路与降级链路都改用它作为端点；未设置时固定用百炼北京端点。这个接缝只读环境变量，不进清单配置、不进插件设置、不进面板，生产路径没有界面能改它。值必须匹配 `^http://(127\.0\.0\.1|localhost):\d+$`，只允许回环桩的裸 origin，不能带路径；覆盖生效时插件自己把两条链路的标准路径接在裸 origin 后面，识别走 `/api/v1/services/aigc/multimodal-generation/generation`，候选提取走 `/api/v1/services/aigc/text-generation/generation`；不匹配时忽略该变量并 `logger.warn`，此时插件照常打真实百炼端点。该变量只读 Alma 进程的环境，必须在 Alma 启动前设好。Alma 自己就用 `ALMA_TEST_PLUGIN_REGISTRY_URL` 做同类的事。
 
 覆盖生效时状态栏 tooltip 追加「（测试上游）」，日志的 `upstream` 记 `stub`，四态文本不变。
 
-桩服务按请求体的 `model` 字段区分两条链路。验收标准 4 的桩对 `qwen-audio-3.1-asr-flash` 返回 500、对 `qwen3-asr-flash` 返回 200 与一段文本，改成 401 时两条链路都返回 401。验收标准 10 的桩把收到的 `parameters.vocabulary` 原样落盘供检查。验收标准 9 在同一个桩下把 `DASHSCOPE_API_KEY` 覆盖成哨兵字符串，分别跑一次桩 200 与一次桩 401，然后在术语库文件、日志文件、插件 logger 输出与服务端控制台日志里检索哨兵；环境变量要在 Alma 启动前设好，插件与 Alma 同进程读同一份 `process.env`。
+桩服务按请求路径与请求体的 `model` 字段区分两条链路。验收标准 4 的桩对 `qwen-audio-3.1-asr-flash` 返回 500、对 `qwen3-asr-flash` 返回 200 与一段文本，改成 401 时两条链路都返回 401。验收标准 10 的桩把收到的 `parameters.vocabulary` 原样落盘供检查。验收标准 9 在同一个桩下把 `DASHSCOPE_API_KEY` 覆盖成哨兵字符串，分别跑一次桩 200 与一次桩 401，然后在术语库文件、日志文件、插件 logger 输出与服务端控制台日志里检索哨兵；环境变量要在 Alma 启动前设好，插件与 Alma 同进程读同一份 `process.env`。
 
 ## 常量与约定
 
@@ -504,6 +506,8 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 
 跨词条判断只有一处：同一个写法被两个不同术语声明，或者写法与任一词条的术语相同。这两种情形不判词条违规，只在构建替换规则时剔除该规则；面板提交与候选加入时拒绝并提示原因。读盘不做跨词条判断，`normalizeEntries` 的单条校验口径不变。
 
+说明字段 `note` 在四条写入路径上共用同一个截断 `clampNote`：读盘规范化、面板 `add`、面板 `update{note}` 与候选写入都 trim 后截断到 `NOTE_MAX_CHARS`（60 个字符），空串表示没有说明。面板把 `note` 改成空串时词条不再带这个字段，文件里不留空值。
+
 ### 文本纠正
 
 规则在每次转写请求里、读盘之后构建一次，只取启用词条。
@@ -511,16 +515,16 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 1. 开关 `heardFixEnabled` 为 false 时不构建规则，文本原样返回。
 2. 收集每个启用词条的 `heard` 项，生成「写法 → 术语」规则。
 3. 剔除写法与任一词条术语（含停用词条）相同的规则：用户把 A 的写法写成 B 的正词时，不能把 B 改成 A。
-4. 剔除写法被两个不同术语声明的规则：歧义不猜。
+4. 剔除写法被两个不同术语声明的规则：歧义不猜。歧义判断把停用词条的声明也算进去：停用词条自己不产生规则，但它声明过的写法会让别的词条同写法的规则不生效。
 5. 剩余规则按写法长度降序排列，按首字符分桶。
 
 替换用一次从左到右的扫描：每个位置按长度降序尝试当前桶里的规则，命中就写出术语并跳过写法的长度，未命中就原样写一个字符。一次扫描保证替换结果不会被再次替换。中文按子串精确匹配；纯 ASCII 写法按整词边界匹配（两侧不能是 ASCII 字母或数字）且大小写不敏感，与术语判重的口径一致。
 
-纠正发生在 `respondSuccess` 里、文本 trim 之后、写响应之前，主链路与降级链路都走这一步。转写日志多一个 `fixed` 字段记本次替换次数，不记文本。状态栏四态不变。
+纠正发生在 `respondSuccess` 里、文本 trim 之后、写响应之前，主链路与降级链路都走这一步。转写日志多两个字段：`fixed` 记本次命中替换的次数，`heardSkipped` 记被剔除的规则数（写法与任一词条术语相同、写法被两个术语声明）。两个字段只记数字，不记词条与文本；`heardFixEnabled` 关闭时不构建规则，`heardSkipped` 恒为 0。状态栏四态不变。
 
 ### 候选提取
 
-**触发。** `ServerDeps` 增一个可选回调 `onTranscribed?: (info: { text: string; tier: "enhanced" | "fallback"; language: string }) => void`。`respondSuccess` 在 `sendJson` 之后调用它，回调里的异常全部吞掉。`main.ts` 在回调里判断开关与并发，再调 `suggest.ts`。主链路与降级成功都触发，失败转写不触发。
+**触发。** `ServerDeps` 增一个可选回调 `onTranscribed?: (info: TranscribedInfo) => void`，`TranscribedInfo` 带 `text`、`tier`、`language` 与 `responseEnded`。回调在 HTTP 响应写出之后触发（`respondSuccess` 把它挂在 `sendJson` 的写出完成回调上），`responseEnded` 恒为 true，单测用这个字段抓住把回调挪到响应路径上的改动。回调里的异常全部吞掉，不影响已经写出的响应。`main.ts` 在回调里判断开关与并发，再调 `suggest.ts`。主链路与降级成功都触发，失败转写不触发。
 
 **请求。** 端点是 `https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation`，与识别端点同 host、同 `region=cn`、同一把密钥，请求头与识别请求相同。调用与解析复用 `upstream.ts`：`callUpstream` 发请求，`extractText` 按 `output.choices[0].message.content` 与 `output.text` 两处取文本。
 
@@ -541,7 +545,7 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 
 **输入。** 本次转写文本截断到 `SUGGEST_TEXT_MAX_CHARS`（2000 个字符），加上当前启用词条里按文件顺序的前 `SUGGEST_TERMS_MAX`（200）条术语，每条只发术语名，有 `note` 的附截断到 30 个字符的说明。权重、超级热词开关、启用状态与 `heard` 不发。
 
-**解析。** 取回复文本里第一个 `[` 到最后一个 `]` 之间的内容做 `JSON.parse`，解析失败整次丢弃。数组每项按下列规则校验，不合格的项丢弃。`name` 必须通过 `validateTerm`。`heard` 不是数组时视为空数组，每项必须通过 `validateTerm`，去重并剔除等于 `name` 的项。与现有词条术语相同的 `name` 只有带上词库里还没有的 `heard` 时才保留。与已忽略名单相同的 `name` 丢弃。`note` 不是字符串时视为空串，超过 `NOTE_MAX_CHARS` 截断。单次最多保留 `SUGGEST_MAX_PER_RUN`（5）条，按出现顺序截断。
+**解析。** 取回复文本里第一个 `[` 到最后一个 `]` 之间的内容做 `JSON.parse`，解析失败整次丢弃。数组每项按下列规则校验，不合格的项丢弃。`name` 必须通过 `validateTerm`。`heard` 不是数组时视为空数组，每项必须通过 `validateTerm`，去重并剔除等于 `name` 的项。与现有词条术语相同的 `name` 只有带上词库里还没有的 `heard` 时才保留。与已忽略名单相同的 `name` 丢弃。同一批里两个不同候选声明同一个写法时，先出现的那个保留这项写法，后出现的只丢掉这一项写法（不丢整条候选），免得两个候选共享写法到「加入所选」时才被跨词条冲突整批拒掉。`note` 不是字符串时视为空串，超过 `NOTE_MAX_CHARS` 截断。单次最多保留 `SUGGEST_MAX_PER_RUN`（5）条，按出现顺序截断。
 
 **限流与失败。** 进程内一个布尔位保证同一时刻只跑一次提取，运行中再来的转写直接跳过并记一行日志。单次超时 `SUGGEST_TIMEOUT_MS`（8000 毫秒），用 `AbortSignal.timeout`。`dispose` 时中止在途提取。提取失败、超时、解析失败、校验后为空都只写一行 `event=suggest` 的元数据日志，不改状态栏、不弹通知、不影响已经写出的转写响应。
 
@@ -562,19 +566,21 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 
 已忽略名单 `~/.config/alma/voice-glossary/glossary-dismissed.json` 存 `{"version":1,"names":["…"]}`，判重按 `termKey`，名单里的名字不再进候选文件。
 
-加入词库走 `mutateGlossary`，与面板改动共用同一个写队列与合并口径。新术语按默认权重 4、非超级热词、启用写入，带上 `heard` 与 `note`；已有同名术语只补 `heard`（去重）与空 `note`，不改动权重、超级热词开关与启用状态。候选里的写法与任一词条术语相同时，该写法不写入并提示。加入成功后从候选文件移除该候选。
+加入词库走 `mutateGlossary`，与面板改动共用同一个写队列与合并口径。新术语按默认权重 4、非超级热词、启用写入，带上 `heard` 与 `note`；已有同名术语只补 `heard`（去重）与空 `note`，不改动权重、超级热词开关与启用状态。候选里的写法与任一词条术语相同时，该写法不写入并提示。跨词条冲突整次拒绝并给出原因，不做部分写入。所选候选没有带来新内容（词库里已有这些名字与写法）时不写盘，面板如实反馈「所选候选没有带来新内容，词库未改动」，不报「新增 0 条」。加入成功后从候选文件移除该候选。
 
 ### 面板
 
-面板状态消息 `state` 新增三处。`glossary.entries[]` 每项带 `heard` 与 `note`。`candidates` 带 `total`、`shown` 与 `entries[]`，每项含 `name`、`note`、`heard`、`count`、`lastSeen`。`settings` 带 `suggestEnabled` 与 `heardFixEnabled`。
+面板状态消息 `state` 新增三处。`glossary.entries[]` 每项带 `heard` 与 `note`。`candidates` 带 `total`、`shown`、`corrupt`、`reason` 与 `entries[]`，每项含 `name`、`note`、`heard`、`count`、`lastSeen`。`settings` 带 `suggestEnabled` 与 `heardFixEnabled`。
 
 面板到插件的消息新增四种，原有消息不变。`update` 与 `add` 增加可选 `heard`（字符串数组）。`candidateAdd { names: string[] }` 加入所选。`candidateDismiss { names: string[] }` 忽略所选。`setSuggestEnabled { enabled: boolean }` 与 `setHeardFixEnabled { enabled: boolean }` 写插件私有设置。
 
-候选区的行沿用现有 `.entry` 结构与 `--alma-*` 变量：有 `heard` 的候选默认勾选，按钮是「加入所选（N）」与「忽略所选」，空态写「没有新的候选词」。词条行下方多一行「可能被识别成：xxx、yyy」，行内一个文本框编辑写法，按逗号、顿号、竖线、分号与换行切分。
+候选区的行沿用现有 `.entry` 结构与 `--alma-*` 变量：有 `heard` 的候选默认勾选，按钮是「加入所选（N）」与「忽略所选」，空态写「没有新的候选词」。候选文件损坏时（`corrupt` 为 true）候选区上方显示横幅，写明损坏原因与「已改名备份并按空候选处理」。词条行下方多一行「可能被识别成：xxx、yyy」，行内一个文本框编辑写法。
+
+写法输入框的约定：多个写法用顿号、逗号、竖线、分号与换行分隔，半角与全角都认。写法本身含这些分隔符或反斜杠时前面加反斜杠转义，回填按同一规则转义，解析与回填可逆，带分隔符的写法不会被切成两项。
 
 ### 日志
 
-转写日志行新增 `fixed`（本次替换次数）。候选提取单独写一行，不与转写日志混在一起。
+转写日志行新增 `fixed`（本次命中替换次数，主链路与降级链路都记，不记文本）与 `heardSkipped`（本次被剔除的纠正规则数，不记词条，`heardFixEnabled` 关闭时恒为 0）；失败日志也带这两个字段，`fixed` 为 0。候选提取单独写一行，不与转写日志混在一起。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -591,7 +597,7 @@ Alma 启动时 `loadPlugins().then(() => activateEnabledPlugins())` 是一条不
 
 ### 测试接缝
 
-文本模型与识别端点共用同一个测试环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM`：桩服务按请求路径与请求体的 `model` 字段区分，`/api/v1/services/aigc/multimodal-generation/generation` 是识别，`/api/v1/services/aigc/text-generation/generation` 是候选提取，桩的裸 origin 规则不变。`suggest.ts` 另收 `fetchImpl`、`endpointUrl`、`model`、`timeoutMs` 注入点，只给单测用，生产调用取默认值；`main.ts` 的 `PluginDeps` 增 `candidatesFile`、`dismissedFile` 与候选提取的注入点，避免单测写到真实数据目录。
+文本模型与识别端点共用同一个测试环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM`：覆盖值只认回环桩的裸 origin，两条链路的标准路径由插件自己接在后面；桩服务按请求路径与请求体的 `model` 字段区分，`/api/v1/services/aigc/multimodal-generation/generation` 是识别，`/api/v1/services/aigc/text-generation/generation` 是候选提取。`suggest.ts` 另收 `fetchImpl`、`endpointUrl`、`model`、`timeoutMs` 注入点，只给单测用，生产调用取默认值；`main.ts` 的 `PluginDeps` 增 `candidatesFile`、`dismissedFile` 与候选提取的注入点，避免单测写到真实数据目录。
 
 ### 新增测试
 
@@ -669,7 +675,7 @@ WAV 只解析头、不重采样。解析头是为了拿到采样率与音频时�
 
 ## 待实测确认的假设
 
-已由实测确认、不再列为假设：编译后的插件能加载内建模块与释放端口（实测 1）；`openai-compatible` 请求不带 `Origin`（实测 2）；上游返回 `usage` 及其字段名、`language_hints` 缺失时热词仍生效、热词规模对 token 与延迟的影响、热词型 400 的摘要形态（实测 3）；文本模型 `qwen-flash` 在当前百炼账号下可用并接受 `parameters.result_format = "message"`（真实调用 3 次：`qwen-turbo` 返回 HTTP 404 `InvalidParameter / Model not exist`，`qwen-plus` 200 / 1448 毫秒，`qwen-flash` 200 / 702 毫秒，取更快的 `qwen-flash`）。
+已由实测确认、不再列为假设：编译后的插件能加载内建模块与释放端口（实测 1）；`openai-compatible` 请求不带 `Origin`（实测 2）；上游返回 `usage` 及其字段名、`language_hints` 缺失时热词仍生效、热词规模对 token 与延迟的影响、热词型 400 的摘要形态（实测 3）；文本模型 `qwen-flash` 在当前百炼账号下可用并接受 `parameters.result_format = "message"`（真实调用 3 次：`qwen-turbo` 返回 HTTP 404 `InvalidParameter / Model not exist`，`qwen-plus` 200 / 1448 毫秒，`qwen-flash` 200 / 702 毫秒，取更快的 `qwen-flash`）；回复里 `output.choices[0].message.content` 是字符串，`usage` 含 `input_tokens`、`output_tokens` 与 `total_tokens`；候选提取走插件链路已真机跑通（v2 验收 3 次真实提取，第 1 次 `upstreamMs=786`、`inputTokens=292`、`outputTokens=86`、`candidates=3`、`merged=3`）。
 
 仍待确认：
 
@@ -680,7 +686,7 @@ WAV 只解析头、不重采样。解析头是为了拿到采样率与音频时�
 5. 正常退出 Alma 是否调用插件 `dispose`（需桌面端实测）。
 6. 上游对 base64 音频载荷的体积上限（实测 3 只发了 290446 字节的音频，请求体 378 KB 到 406 KB）。
 7. 上游 token 在 500 条热词后封顶的机制（实测 3 调用次数用尽，机制未确认）。
-8. 候选提取走插件链路的真实响应与耗时（直接调用已确认 `output.choices[0].message.content` 是字符串、`usage` 含 `input_tokens` 与 `output_tokens`；插件链路的一次成功提取与真实耗时待跑通）。
+8. 候选提取的稳定性：真机 3 次提取里有 1 次 `qwen-flash` 只回 1 个输出 token（`errorCode=empty`、`candidates=0`，同一次转写仍正常返回），提示词里「只输出 JSON 数组」的约束是否够稳、要不要换模型或改提示词，待观察。
 9. 文本模型 `qwen-flash` 的公开单价（设计里的成本估算按公开价口径，单价待核实）。
 
 ## Handoff Context
@@ -695,7 +701,7 @@ WAV 只解析头、不重采样。解析头是为了拿到采样率与音频时�
 - Decisions: 插件内本地转写服务；主链路 `qwen-audio-3.1-asr-flash` 加即时热词；降级 `qwen3-asr-flash` 直连一次；端口固定 23901；WAV 只解析头不重采样；每次请求同步读盘；未启用时不监听端口；测试用上游覆盖只认环境变量；状态栏四态固定文本；v2 的 `heard` 只做精确替换且不进热词；候选提取用百炼文本模型 `qwen-flash`、响应后异步触发、用户勾选后才写词库
 - Source files: `docs/PRD-AlmaVoiceGlossary-MVP.md`；`docs/research-AlmaVoiceGlossary.md`；`docs/spike1-bun-plugin.md`；`docs/spike2-client-timing.md`；`docs/spike3-upstream-cost.md`；`D:\Alma\alma-server\lib\server.mjs`；`D:\Alma\alma-server\resources\bundled-skills\plugin-creator\SKILL.md`；`D:\HuiYi\work\src\src\HuiYi.Core\Glossary.cs`、`GlossaryCandidates.cs`、`GlossaryCandidatesWindow.cs`（只读参考）
 - Open questions: 桌面客户端 5 项（生效延迟、是否强制 `apiKey` 非空、转写超时、真实录音格式、正常退出是否调 `dispose`）加上游 base64 体积上限与 token 封顶机制，见「待实测确认的假设」；文本模型 `qwen-flash` 的公开单价待核实；候选推荐与易听成写法纠正的默认开关取值待老板拍板
-- Next stage: MVP 实现与验收已完成（见 `docs/acceptance-AlmaVoiceGlossary.md`）；v2 增量的需求与设计已写完，文本模型已定为 `qwen-flash`，等老板确认默认开关取值后进实现
+- Next stage: v2 已实现、独立审查通过、真机验收完成（AC12–AC15 通过、AC16/17 部分通过，见 docs/acceptance-AlmaVoiceGlossary.md）；剩余：需带 ALMA_VOICE_GLOSSARY_UPSTREAM 重启 Alma 的桩验证（AC4/AC9/AC10/AC13–AC17 桩段）、AC2 的 T2 资产、桌面端 UI 人工核对
 
 ---
 
