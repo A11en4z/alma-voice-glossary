@@ -25,15 +25,15 @@ Last verified: 2026-12
 
 ## AI Runtime
 
-- Provider/runtime: 阿里云百炼（DashScope），端点 `https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation`（固定 `region=cn`）；主链路 `qwen-audio-3.1-asr-flash`，降级链路 `qwen3-asr-flash`。
+- Provider/runtime: 阿里云百炼（DashScope），固定 `region=cn`。识别端点 `https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation`（主链路 `qwen-audio-3.1-asr-flash`，降级链路 `qwen3-asr-flash`）；候选提取端点 `https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation`（默认 `qwen-turbo`，可用性待实测）。
 - Model can see:
   - Public: 无
-  - User-owned: 用户口述音频、multipart 的 `language`、启用词条的术语与权重
-  - Never send: 百炼密钥以外的凭据、本地 token、设置快照、元数据日志、词条之外的本机文件
-- Tools/actions: 外部网络调用，范围只有百炼识别端点；插件不注册 AI 工具。
-- Approval gates: 真实音频的付费转写与 `spikes/spike3/probe.mjs`（单轮上限 25 次，实测 3 一轮约 0.0033 美元）；回环桩上游不产生费用。
-- Retention/training setting to verify: 上游对音频与热词的留存策略未核实，代码与文档都不声称其内容。
-- Fallback: 主链路网络错误、超时、5xx 或 400 时降级到 `qwen3-asr-flash` 一次；降级也失败返回非 2xx，语音输入报错，不返回空文本。
+  - User-owned: 用户口述音频、multipart 的 `language`、启用词条的术语与权重；候选推荐开启时还有本次转写文本与启用词条的术语名（含说明）
+  - Never send: 百炼密钥以外的凭据、本地 token、设置快照、元数据日志、词条之外的本机文件；转写文本不落盘、不进日志
+- Tools/actions: 外部网络调用，范围是百炼识别端点与百炼文本生成端点；插件不注册 AI 工具。
+- Approval gates: 真实音频的付费转写、`spikes/spike3/probe.mjs`（单轮上限 25 次，实测 3 一轮约 0.0033 美元）与真实文本模型调用；回环桩上游不产生费用。
+- Retention/training setting to verify: 上游对音频、热词与转写文本的留存策略未核实，代码与文档都不声称其内容。
+- Fallback: 主链路网络错误、超时、5xx 或 400 时降级到 `qwen3-asr-flash` 一次；降级也失败返回非 2xx，语音输入报错，不返回空文本。候选提取失败、超时或开关关闭都不影响转写返回与状态栏四态。
 
 ## Important Patterns
 

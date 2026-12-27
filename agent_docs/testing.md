@@ -34,7 +34,7 @@
 | Auth, billing, migrations, deployment | 人工审阅加定向测试（Bearer 校验、Origin 拒绝、设置快照与恢复） |
 | AI/tool behavior | 固定测试音频 T1 的命中率与降级行为，加数据边界检查 |
 
-验收判据以 `docs/PRD-AlmaVoiceGlossary-MVP.md` 的 11 条验收标准为准。固定测试音频是 `spikes/spike3/T1.wav`（9.075 秒，16 kHz 单声道 16 bit，朗读「帮我核对一下 Magpie 和 Alma 的配置，再通知祺元、洛柯和璇枢明天上午十点开会。」）。桩上游通过环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM` 指向回环地址，按请求体的 `model` 字段区分两条链路。
+验收判据以 `docs/PRD-AlmaVoiceGlossary-MVP.md` 的 11 条 MVP 验收标准加 v2 增量的 AC12–AC17 为准。固定测试音频是 `spikes/spike3/T1.wav`（9.075 秒，16 kHz 单声道 16 bit，朗读「帮我核对一下 Magpie 和 Alma 的配置，再通知祺元、洛柯和璇枢明天上午十点开会。」）。桩上游通过环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM` 指向回环地址，按请求体的 `model` 字段区分两条链路。
 
 ## AI Checks
 
@@ -44,3 +44,5 @@
 - Failure case: 上游超时或网络错误时降级一次；整请求预算耗尽返回 504；并发队列满返回 503。本地服务不能返回 200 加非字符串 `text`，Alma 会静默当成空转写。
 - Tool/action check: 插件不注册 AI 工具。词条校验是唯一防线：超长词条、权重 100 与 0、2001 个词条都被上游返回 200，本地必须拒绝或截断。
 - Data check: 把 `DASHSCOPE_API_KEY` 覆盖成哨兵字符串，跑一次成功与一次失败转写后，术语库文件、元数据日志、插件 logger 输出与服务端控制台日志里检索不到哨兵；日志里没有音频内容与转写文本。
+- 候选提取检查（桩文本模型）：转写仍返回 200 与文本，`candidates.json` 里只出现候选字段、没有整句原文，元数据日志只有 `event=suggest` 的元数据行；桩返回 500、超时或非法 JSON 时状态栏四态不变。
+- 易听成写法检查（桩上游）：启用词条的 `heard` 命中时返回文本被替换成术语，关掉开关或停用词条后不替换，日志只多一个替换次数字段。

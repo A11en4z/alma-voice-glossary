@@ -47,6 +47,10 @@ Read only the documents needed for the task. Current progress belongs in `MEMORY
 - 状态栏只显示四种固定文本之一：`术语库增强`、`直连降级（无热词）`、`未启用`、`错误：<原因>`。降级态不附原因，原因只进 tooltip 与日志。
 - 测试接缝只有环境变量 `ALMA_VOICE_GLOSSARY_UPSTREAM`，值必须匹配 `^http://(127\.0\.0\.1|localhost):\d+$`，不匹配时忽略并 `logger.warn`。它不进清单、插件设置与面板，必须在 Alma 启动前设好。
 - 不使用任何 OpenAI/GPT/Codex 相关服务与工具，插件内不调本地 whisper。
+- `heard` 不进 `vocabulary`、不占 2000 与 50 的额度，它只用于面板展示与返回文本的精确替换。替换只对启用词条生效，只做精确匹配（中文子串、ASCII 整词边界且大小写不敏感）；写法与任一词条术语相同、或被两个术语同时声明时不替换。
+- 候选词只推荐、不自动写词库，加入必须由用户在面板勾选。`candidates.json` 只存 name、note、heard、计数与时间，不存转写原文。
+- 候选提取在响应写出之后异步执行，同一时刻只跑一次，失败只写一行 `event=suggest` 日志，不改状态栏、不弹通知。
+- 测试桩要同时处理识别端点与文本生成端点两条路径，按请求路径与请求体的 `model` 字段区分。
 
 ## Protected areas
 
@@ -64,21 +68,21 @@ consequential decision; a multi-file edit alone is not an approval boundary.
 本项目的具体边界：
 
 - 本地操作：改插件源码、读术语库、起本地服务、打回环桩上游、跑 `vocab.mjs` 与 `analyze.mjs`、`cost.mjs`。
-- 外部付费：只有百炼识别端点按 token 计费。真实音频的端到端转写与 `probe.mjs` 都要先取得老板同意；桩上游下不产生费用。
+- 外部付费：百炼识别端点与百炼文本生成端点按 token 计费。真实音频的端到端转写、`probe.mjs` 与真实文本模型调用都要先取得老板同意；桩上游下不产生费用。
 - 百炼密钥只存在于内存与请求头，读取顺序是环境变量 `DASHSCOPE_API_KEY` 优先、其次 `speechProviders.dashscope.apiKey`。密钥不写进术语库、日志、错误响应、面板消息与源码。
 - 错误摘要写日志与返回响应前统一脱敏：把 `sk-[A-Za-z0-9_-]{8,}` 与 `Bearer\s+\S+` 换成 `<redacted>`，再截断到 200 字符。
-- 术语库与日志只落在本机 `~/.config/alma/voice-glossary/`，音频只发往百炼识别接口，不发往第三方对象存储。
+- 术语库、候选与日志只落在本机 `~/.config/alma/voice-glossary/`，音频只发往百炼识别接口，转写文本只发往百炼文本生成接口，都不发往第三方对象存储。转写文本不落盘，候选文件只存候选字段。
 - 插件不改 `whisper.sttModel`，也不覆盖用户启用后手动改成的其他通道；恢复只在当前全局设置仍指向本插件写入的值时执行。
 - 可丢弃的测试夹具：`spikes/spike3/vocab-*.json`（`node spikes/spike3/vocab.mjs` 可重新生成）与 `%TEMP%\vg-spike3\` 下的 `results.jsonl`、`raw/`。
 
 ## AI features
 
-- **Model can see:** 用户口述音频、multipart 的 `language` 字段、启用词条的术语与权重。
-- **Never send:** 百炼密钥以外的任何凭据、本地 token、设置快照、元数据日志、词条之外的本机文件。
-- **AI can do:** 外部网络调用，范围只有百炼识别端点。
-- **Needs approval:** 真实音频的付费转写与 `probe.mjs`（实测 3 一轮 25 次约 0.0033 美元）；切换全局语音设置的启用与停用命令由用户执行。
-- **How to verify behavior:** 回环桩上游加固定测试音频 `spikes/spike3/T1.wav`，判据见 `docs/PRD-AlmaVoiceGlossary-MVP.md` 的验收标准。
-- **Fallback:** 主链路遇到网络错误、超时、5xx 或 400 时降级到 `qwen3-asr-flash` 一次；降级也失败时本地服务返回非 2xx，语音输入报错，不返回空文本。
+- **Model can see:** 用户口述音频、multipart 的 `language` 字段、启用词条的术语与权重；候选推荐开启时还有本次转写文本与启用词条的术语名（含说明）。
+- **Never send:** 百炼密钥以外的任何凭据、本地 token、设置快照、元数据日志、词条之外的本机文件；转写文本不落盘、不进日志、不进错误响应与通知。
+- **AI can do:** 外部网络调用，范围是百炼识别端点与百炼文本生成端点（同账号、同密钥、同 `region=cn`）。
+- **Needs approval:** 真实音频的付费转写与 `probe.mjs`（实测 3 一轮 25 次约 0.0033 美元）；真实文本模型调用（确认模型可用性与单价）；切换全局语音设置的启用与停用命令由用户执行。
+- **How to verify behavior:** 回环桩上游加固定测试音频 `spikes/spike3/T1.wav`，候选提取用桩文本模型，判据见 `docs/PRD-AlmaVoiceGlossary-MVP.md` 的验收标准（AC1–AC11 与 v2 的 AC12–AC17）。
+- **Fallback:** 主链路遇到网络错误、超时、5xx 或 400 时降级到 `qwen3-asr-flash` 一次；降级也失败时本地服务返回非 2xx，语音输入报错，不返回空文本。候选提取失败、超时或开关关闭都不影响转写返回与状态栏四态。
 
 ## Done means
 
